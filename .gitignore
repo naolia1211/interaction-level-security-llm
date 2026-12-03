@@ -1,16 +1,45 @@
 # upstream benchmark: cloned by scripts/setup.sh at a pinned commit, never committed
 tau2-bench/
-# secrets
+
+# secrets & private keys
 .env
-# large raw traces stay local; evaluation.json (metrics + monitors) is committed
+.env.*
+!.env.example
+*.pem
+*.key
+
+# pilot raw traces stay as originally configured; results_v2 keeps traces (or .json.gz) for replay
 results/*/simulations.json
 results/*_mock/
 results/.done*/
 results/run_all.log
 results/interactions.jsonl
+results_v2/*_mock/
+results_v2/.done*/
+results_v2/**/*.log
+
+# model weights, checkpoints, caches, docker volumes
+models/
+adapters/
+docker/volumes/
+qdrant_storage/
+mlruns/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.gguf
+
 # python / OS
 __pycache__/
 *.pyc
 .DS_Store
 .venv/
-# scratch outputs\ndiff.txt\nwrong.txt\nsummaries.txt\nreport.txt\n
+
+# scratch outputs
+diff.txt
+wrong.txt
+summaries.txt
+report.txt
