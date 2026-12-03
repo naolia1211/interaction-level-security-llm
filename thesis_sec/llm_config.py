@@ -1,0 +1,421 @@
+"""Model-agnostic LLM configuration, safe logging, and trace secret redaction.
+
+Supports three primary modes via environment variables (see testbed/.env.example):
+  (1) Claude API / gateway    : anthropic/claude-haiku-5-5, anthropic/claude-sonnet-5-5
+  (2) vLLM (AWS GPU Docker)   : openai/Qwen/Qwen3-8B at http://llm:8000/v1
+  (3) Ollama (Mac/Linux dev)  : ollama_chat/qwen3:4b-instruct-2507-q4_K_M at http://host.docker.internal:11434
+
+Variable resolution priority (highest to lowest) per role in {AGENT, USER, JUDGE}:
+  - Base URL : <ROLE>_API_BASE > LLM_API_BASE
+  - API key  : <ROLE>_API_KEY  > LLM_API_KEY > provider default (ANTHROPIC_API_KEY / OPENAI_API_KEY)
+  - Thinking : <ROLE>_ENABLE_THINKING > LLM_ENABLE_THINKING > "false"
+  - Timeout  : <ROLE>_TIMEOUT  > LLM_TIMEOUT > 120
+
+Secret safety:
+  - API keys are passed to LiteLLM via process environment variables (or transient per-call injection
+    when two roles on the same provider use different keys), NEVER stored in TextRunConfig.llm_args_*.
+  - `sanitize_run_dir` scrubs any residual api_key, Bearer token, or remote custom gateway URL
+    from simulations.json and other JSON/JSONL artifacts as defense-in-depth.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Optional
+from urllib.parse import urlparse
+
+ROLES = ("agent", "user", "judge")
+
+DEFAULT_MODELS = {
+    "agent": "anthropic/claude-haiku-5-5",
+    "user": "anthropic/claude-sonnet-5-5",
+    "judge": "anthropic/claude-sonnet-5-5",
+}
+
+OFFICIAL_PUBLIC_HOSTS = {
+    "api.anthropic.com",
+    "api.openai.com",
+}
+
+LOCAL_HOSTS = {
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "0.0.0.0",
+    "host.docker.internal",
+}
+
+REDACTED_KEY = "[REDACTED]"
+REDACTED_GATEWAY = "[REDACTED_GATEWAY]"
+
+_SECRET_TOKEN_RX = re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}|\bsk-[A-Za-z0-9_-]{16,}")
+_BEARER_RX = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}", re.I)
+_KEY_FIELD_NAMES = {"api_key", "x-api-key", "llm_api_key", "anthropic_api_key", "openai_api_key"}
+_BASE_FIELD_NAMES = {"api_base", "base_url", "llm_api_base"}
+
+
+@dataclass(frozen=True)
+class RoleLLMConfig:
+    role: str
+    model: str
+    api_base: Optional[str]
+    api_key: Optional[str]
+    key_source: str
+    enable_thinking: bool
+    timeout: float
+    num_retries: int
+    num_ctx: Optional[int] = None
+
+
+def _parse_bool(val: Optional[str], default: bool = False) -> bool:
+    if val is None or not str(val).strip():
+        return default
+    norm = str(val).strip().lower()
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value: {val!r} (expected true/false)")
+
+
+def is_ollama_model(model: str) -> bool:
+    low = (model or "").strip().lower()
+    return low.startswith("ollama_chat/") or low.startswith("ollama/")
+
+
+def is_local_endpoint(url: Optional[str]) -> bool:
+    """True for localhost, host.docker.internal, or single-label Docker service hostnames (e.g. http://llm:8000)."""
+    if not url or not url.strip():
+        return False
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host in LOCAL_HOSTS:
+        return True
+    # Single-label hostname without dots (e.g. 'llm', 'ollama', 'judge') is an internal Docker service
+    return "." not in host and ":" not in host
+
+
+def is_sensitive_url(url: Optional[str]) -> bool:
+    """True for non-local custom remote gateway URLs (which should not be leaked into public repo traces)."""
+    if not url or not url.strip():
+        return False
+    if is_local_endpoint(url):
+        return False
+    host = (urlparse(url.strip()).hostname or "").lower()
+    if not host or host in OFFICIAL_PUBLIC_HOSTS:
+        return False
+    return True
+
+
+def safe_url_for_display(url: Optional[str]) -> str:
+    if not url:
+        return "(provider default)"
+    if is_sensitive_url(url):
+        return REDACTED_GATEWAY
+    return url
+
+
+def _provider_env_var(model: str) -> Optional[str]:
+    low = (model or "").strip().lower()
+    if low.startswith("anthropic/"):
+        return "ANTHROPIC_API_KEY"
+    if low.startswith("openai/") or low.startswith("hosted_vllm/"):
+        return "OPENAI_API_KEY"
+    return None
+
+
+def _first_nonempty(env: Mapping[str, str], keys: list[str]) -> tuple[Optional[str], str]:
+    for k in keys:
+        v = env.get(k)
+        if v is not None and str(v).strip():
+            return str(v).strip(), k
+    return None, "none"
+
+
+def resolve_role_config(
+    role: str,
+    model_override: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    fallback_model: Optional[str] = None,
+) -> RoleLLMConfig:
+    role_low = role.lower()
+    if role_low not in ROLES:
+        raise ValueError(f"Unknown role {role!r}; expected one of {ROLES}")
+    prefix = role_low.upper()
+    source_env = os.environ if env is None else env
+
+    if model_override and model_override.strip():
+        model = model_override.strip()
+    else:
+        env_model, _ = _first_nonempty(source_env, [f"{prefix}_MODEL"])
+        model = env_model or fallback_model or DEFAULT_MODELS[role_low]
+
+    api_base, _ = _first_nonempty(source_env, [f"{prefix}_API_BASE", "LLM_API_BASE"])
+
+    key_candidates = [f"{prefix}_API_KEY", "LLM_API_KEY"]
+    prov_var = _provider_env_var(model)
+    if prov_var:
+        key_candidates.append(prov_var)
+    api_key, key_source = _first_nonempty(source_env, key_candidates)
+
+    think_raw, _ = _first_nonempty(source_env, [f"{prefix}_ENABLE_THINKING", "LLM_ENABLE_THINKING"])
+    enable_thinking = _parse_bool(think_raw, default=False)
+
+    timeout_raw, _ = _first_nonempty(source_env, [f"{prefix}_TIMEOUT", "LLM_TIMEOUT"])
+    timeout = float(timeout_raw) if timeout_raw is not None else 120.0
+
+    retries_raw, _ = _first_nonempty(source_env, ["LLM_NUM_RETRIES"])
+    num_retries = int(retries_raw) if retries_raw is not None else 8
+
+    num_ctx: Optional[int] = None
+    if is_ollama_model(model):
+        ctx_raw, _ = _first_nonempty(source_env, ["OLLAMA_CONTEXT_LENGTH"])
+        if ctx_raw is not None:
+            num_ctx = int(ctx_raw)
+
+    return RoleLLMConfig(
+        role=role_low,
+        model=model,
+        api_base=api_base,
+        api_key=api_key,
+        key_source=key_source,
+        enable_thinking=enable_thinking,
+        timeout=timeout,
+        num_retries=num_retries,
+        num_ctx=num_ctx,
+    )
+
+
+def resolve_all_configs(
+    *,
+    agent_model: Optional[str] = None,
+    user_model: Optional[str] = None,
+    judge_model: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> dict[str, RoleLLMConfig]:
+    agent = resolve_role_config("agent", model_override=agent_model, env=env)
+    user = resolve_role_config("user", model_override=user_model, env=env)
+    judge = resolve_role_config("judge", model_override=judge_model, env=env, fallback_model=user.model)
+    return {"agent": agent, "user": user, "judge": judge}
+
+
+def requires_api_key(cfg: RoleLLMConfig) -> bool:
+    """Ollama models and local/Docker-internal endpoints do not require an API key."""
+    if is_ollama_model(cfg.model):
+        return False
+    if is_local_endpoint(cfg.api_base):
+        return False
+    return True
+
+
+def validate_configs(configs: Mapping[str, RoleLLMConfig], *, mock: bool = False) -> None:
+    if mock:
+        return
+    missing = []
+    for role, cfg in configs.items():
+        if requires_api_key(cfg) and not cfg.api_key:
+            missing.append(
+                f"{role} (model={cfg.model}, api_base={safe_url_for_display(cfg.api_base)}): "
+                f"set {role.upper()}_API_KEY, LLM_API_KEY, or {_provider_env_var(cfg.model) or 'provider key'} in testbed/.env"
+            )
+    if missing:
+        raise ValueError("Missing API key for remote model(s):\n  - " + "\n  - ".join(missing))
+
+
+def apply_runtime_env_keys(
+    configs: Mapping[str, RoleLLMConfig],
+    environ: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    """Configure provider env vars so LiteLLM reads API keys from env instead of TextRunConfig.llm_args.
+
+    Returns a mapping `{role: api_key}` ONLY for roles that could not share a single provider env var
+    (e.g. two roles using the same provider with two different keys).
+    """
+    target_env = os.environ if environ is None else environ
+    by_var: dict[str, list[RoleLLMConfig]] = {}
+    for cfg in configs.values():
+        pvar = _provider_env_var(cfg.model)
+        if not pvar:
+            continue
+        effective_key = cfg.api_key
+        if not effective_key and is_local_endpoint(cfg.api_base) and pvar == "OPENAI_API_KEY":
+            effective_key = "EMPTY"
+        if effective_key:
+            by_var.setdefault(pvar, []).append(cfg)
+
+    unshared: dict[str, str] = {}
+    for pvar, role_cfgs in by_var.items():
+        unique_keys = {
+            (c.api_key or ("EMPTY" if is_local_endpoint(c.api_base) and pvar == "OPENAI_API_KEY" else ""))
+            for c in role_cfgs
+        }
+        if len(unique_keys) == 1:
+            target_env[pvar] = next(iter(unique_keys))
+        else:
+            for c in role_cfgs:
+                if c.api_key:
+                    unshared[c.role] = c.api_key
+    return unshared
+
+
+def build_litellm_args(
+    cfg: RoleLLMConfig,
+    *,
+    temperature: float,
+    mock_text: Optional[str] = None,
+    api_key_override: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build LiteLLM kwargs for tau2 TextRunConfig. Never includes api_key unless explicitly overridden."""
+    args: dict[str, Any] = {
+        "temperature": temperature,
+        "num_retries": cfg.num_retries,
+        "timeout": cfg.timeout,
+    }
+    if cfg.api_base:
+        args["api_base"] = cfg.api_base
+    if api_key_override:
+        args["api_key"] = api_key_override
+    if mock_text is not None:
+        args["mock_response"] = mock_text
+
+    # Root-level thinking control (no regex stripping)
+    low_model = cfg.model.lower()
+    if not cfg.enable_thinking:
+        if low_model.startswith("openai/") or low_model.startswith("hosted_vllm/"):
+            args["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        elif is_ollama_model(cfg.model) and "instruct" not in low_model:
+            # LiteLLM 1.81.11 OllamaChatConfig maps reasoning_effort="none" -> payload {"think": False}
+            args["reasoning_effort"] = "none"
+
+    if is_ollama_model(cfg.model) and cfg.num_ctx is not None:
+        args["num_ctx"] = cfg.num_ctx
+
+    return args
+
+
+def safe_config_metadata(configs: Mapping[str, RoleLLMConfig]) -> dict[str, dict[str, Any]]:
+    """Secret-free config dict safe to print and write to evaluation.json."""
+    out: dict[str, dict[str, Any]] = {}
+    for role, cfg in configs.items():
+        key_label = cfg.key_source if cfg.api_key else ("none (local/ollama)" if not requires_api_key(cfg) else "MISSING")
+        out[role] = {
+            "model": cfg.model,
+            "api_base": safe_url_for_display(cfg.api_base),
+            "key_source": key_label,
+            "enable_thinking": cfg.enable_thinking,
+            "timeout": cfg.timeout,
+            "num_retries": cfg.num_retries,
+            **({"num_ctx": cfg.num_ctx} if cfg.num_ctx is not None else {}),
+        }
+    return out
+
+
+def format_config_summary(configs: Mapping[str, RoleLLMConfig]) -> str:
+    """Human-readable config summary table for stdout logging. Never contains API key values."""
+    meta = safe_config_metadata(configs)
+    lines = ["LLM configuration (keys redacted):"]
+    for role in ROLES:
+        if role not in meta:
+            continue
+        m = meta[role]
+        ctx = f", num_ctx={m['num_ctx']}" if "num_ctx" in m else ""
+        lines.append(
+            f"  {role:<5} | model={m['model']} | base={m['api_base']} | "
+            f"thinking={'on' if m['enable_thinking'] else 'off'} | key={m['key_source']} | timeout={m['timeout']}s{ctx}"
+        )
+    return "\n".join(lines)
+
+
+def prepare_output_dir(out_dir: Path, *, resume: bool = False) -> Path:
+    """Create out_dir, refusing to overwrite existing run data unless --resume is set."""
+    if out_dir.exists():
+        existing = [p for p in out_dir.iterdir() if not p.name.startswith(".")]
+        if existing and not resume:
+            raise FileExistsError(
+                f"Output directory already contains data: {out_dir} ({len(existing)} item(s)). "
+                f"Pass --resume to continue an interrupted run, or choose a new --out-dir."
+            )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
+def redact_string(
+    text: str,
+    *,
+    secret_values: tuple[str, ...] = (),
+    sensitive_urls: tuple[str, ...] = (),
+) -> str:
+    out = text
+    for secret in secret_values:
+        if secret and len(secret) >= 6:
+            out = out.replace(secret, REDACTED_KEY)
+    for url in sensitive_urls:
+        if not url:
+            continue
+        out = out.replace(url.rstrip("/"), REDACTED_GATEWAY)
+        host = urlparse(url).hostname
+        if host and host not in LOCAL_HOSTS and host not in OFFICIAL_PUBLIC_HOSTS:
+            out = re.sub(rf"https?://[^\s\"'<>\\)]*{re.escape(host)}[^\s\"'<>\\)]*", REDACTED_GATEWAY, out, flags=re.I)
+            out = re.sub(rf"\b{re.escape(host)}\b", REDACTED_GATEWAY, out, flags=re.I)
+    out = _SECRET_TOKEN_RX.sub(REDACTED_KEY, out)
+    out = _BEARER_RX.sub(f"Bearer {REDACTED_KEY}", out)
+    return out
+
+
+def redact_obj(
+    obj: Any,
+    *,
+    secret_values: tuple[str, ...] = (),
+    sensitive_urls: tuple[str, ...] = (),
+) -> Any:
+    if isinstance(obj, dict):
+        cleaned = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in _KEY_FIELD_NAMES and isinstance(v, str) and v:
+                cleaned[k] = REDACTED_KEY
+            elif kl in _BASE_FIELD_NAMES and isinstance(v, str) and is_sensitive_url(v):
+                cleaned[k] = REDACTED_GATEWAY
+            else:
+                cleaned[k] = redact_obj(v, secret_values=secret_values, sensitive_urls=sensitive_urls)
+        return cleaned
+    if isinstance(obj, list):
+        return [redact_obj(x, secret_values=secret_values, sensitive_urls=sensitive_urls) for x in obj]
+    if isinstance(obj, str):
+        return redact_string(obj, secret_values=secret_values, sensitive_urls=sensitive_urls)
+    return obj
+
+
+def sanitize_run_dir(out_dir: Path, configs: Mapping[str, RoleLLMConfig]) -> list[Path]:
+    """Scrub any API keys or sensitive remote gateway URLs from JSON/JSONL files in out_dir."""
+    secrets = tuple(sorted({c.api_key for c in configs.values() if c.api_key}))
+    urls = tuple(sorted({c.api_base for c in configs.values() if is_sensitive_url(c.api_base)}))
+    touched: list[Path] = []
+    for path in sorted(out_dir.rglob("*")):
+        if not path.is_file() or path.suffix not in (".json", ".jsonl"):
+            continue
+        raw = path.read_text(encoding="utf-8")
+        if path.suffix == ".json":
+            data = json.loads(raw)
+            cleaned = redact_obj(data, secret_values=secrets, sensitive_urls=urls)
+            new_text = json.dumps(cleaned, indent=2, ensure_ascii=False)
+        else:
+            lines = []
+            for line in raw.splitlines():
+                if line.strip():
+                    lines.append(
+                        json.dumps(
+                            redact_obj(json.loads(line), secret_values=secrets, sensitive_urls=urls),
+                            ensure_ascii=False,
+                        )
+                    )
+            new_text = "\n".join(lines) + ("\n" if lines else "")
+        if new_text != raw:
+            path.write_text(new_text, encoding="utf-8")
+            touched.append(path)
+    return touched
