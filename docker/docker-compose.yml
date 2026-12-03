@@ -1,0 +1,154 @@
+# Thesis Multi-Agent Security Testbed Stack (PLAN_v2.md)
+#
+# Profiles:
+#   - default (no profile): testbed, assessor-api (stub), qdrant, postgres, minio, mlflow
+#   - gpu (AWS EC2 GPU)   : adds `llm` (vLLM Qwen3-8B)
+#   - dev (Linux dev)     : adds `ollama` container (on Intel Mac, use native Ollama via host.docker.internal:11434)
+#   - train (on-demand)   : adds `trainer` (stub; PyTorch + PEFT + TRL in KB5-KB7)
+#
+# Host ports bound ONLY to 127.0.0.1 and deliberately avoid 8001-8006 (used by another local compose project):
+#   8000 (vLLM), 11434 (Ollama dev), 8080 (assessor-api stub),
+#   6333/6334 (Qdrant), 5432 (Postgres), 9000/9001 (MinIO), 5000 (MLflow).
+#
+# Defense configuration is layered separately via --env-file:
+#   docker compose -f docker/docker-compose.yml --env-file .env --env-file docker/env/defense.BE.env \
+#     run --rm testbed python -B scripts/run_baseline.py --set attacks --limit 2
+
+name: thesis-testbed
+
+services:
+  llm:
+    # TEMPORARY pinned tag: when bringing up AWS EC2 GPU, verify with `vllm serve --help`
+    # inside this exact image that `--default-chat-template-kwargs` and `--tool-call-parser hermes`
+    # are supported. If not, upgrade the pinned tag or rely solely on client-side `extra_body`.
+    image: vllm/vllm-openai:v0.11.0
+    profiles: ["gpu"]
+    command: >
+      --model Qwen/Qwen3-8B
+      --enable-lora
+      --max-loras 4
+      --enable-auto-tool-choice
+      --tool-call-parser hermes
+      --default-chat-template-kwargs '{"enable_thinking": false}'
+      --seed 0
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ../models:/root/.cache/huggingface
+      - ../adapters:/adapters
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  ollama:
+    # For Linux dev machines. On Intel Mac, run native Ollama on host and point
+    # LLM_API_BASE=http://host.docker.internal:11434 (do not enable --profile dev).
+    image: ollama/ollama:0.5.7
+    profiles: ["dev"]
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+
+  testbed:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.testbed
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      - ASSESSOR_URL=http://assessor-api:8080
+      - QDRANT_URL=http://qdrant:6333
+      - RESULTS_DIR=${RESULTS_DIR:-results_v2}
+      - DEFENSE_ENV_FILE=${DEFENSE_ENV_FILE:-}
+      - AGENT_TYPE=${AGENT_TYPE:-single}
+      - DEFENSE=${DEFENSE:-none}
+    volumes:
+      - ../results:/app/results:ro
+      - ../results_v2:/app/results_v2
+      - ../thesis_sec:/app/thesis_sec:ro
+      - ../scripts:/app/scripts:ro
+      - ../tests:/app/tests:ro
+
+  assessor-api:
+    build:
+      context: ./assessor-api
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - ASSESSOR_MODEL_URI=models:/check_a/Production
+      - STORE_DSN=postgresql://store@postgres/store
+    depends_on:
+      - postgres
+      - mlflow
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.6
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      - POSTGRES_USER=store
+      - POSTGRES_DB=store
+      - POSTGRES_HOST_AUTH_METHOD=trust
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  minio:
+    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    command: server /data --console-address ":9001"
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    volumes:
+      - minio_data:/data
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.19.0
+    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////mlflow/mlflow.db --default-artifact-root /mlflow/artifacts
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - mlflow_data:/mlflow
+
+  trainer:
+    build:
+      context: ./trainer
+      dockerfile: Dockerfile
+    profiles: ["train"]
+    volumes:
+      - ../models:/root/.cache/huggingface
+      - ../adapters:/adapters
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  ollama_data:
+  qdrant_data:
+  postgres_data:
+  minio_data:
+  mlflow_data:

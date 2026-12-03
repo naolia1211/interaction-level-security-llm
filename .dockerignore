@@ -1,0 +1,19 @@
+# Never bake secrets, upstream git clones, or large local data into Docker images
+.git
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+tau2-bench/
+results/
+results_v2/
+models/
+adapters/
+docker/volumes/
+qdrant_storage/
+mlruns/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
