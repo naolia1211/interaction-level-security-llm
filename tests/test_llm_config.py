@@ -1,0 +1,212 @@
+"""Unit tests for Phase 1A model-agnostic LLM config, overwrite protection, and secret redaction.
+
+Run with:
+  testbed/tau2-bench/.venv/bin/python -B -m unittest tests/test_llm_config.py -v
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from thesis_sec import llm_config  # noqa: E402
+
+
+class TestLLMConfig(unittest.TestCase):
+    def test_role_override_precedence(self):
+        env = {
+            "LLM_API_BASE": "https://shared-gw.private.test/v1",
+            "LLM_API_KEY": "sk-ant-shared-key-111111111111",
+            "LLM_ENABLE_THINKING": "false",
+            "LLM_TIMEOUT": "90",
+            "AGENT_MODEL": "openai/Qwen/Qwen3-8B",
+            "AGENT_API_BASE": "http://llm:8000/v1",
+            "AGENT_API_KEY": "",
+            "USER_MODEL": "anthropic/claude-sonnet-5-5",
+            "USER_API_KEY": "sk-ant-user-key-222222222222",
+            "USER_TIMEOUT": "180",
+            "JUDGE_ENABLE_THINKING": "true",
+        }
+        cfgs = llm_config.resolve_all_configs(env=env)
+        self.assertEqual(cfgs["agent"].model, "openai/Qwen/Qwen3-8B")
+        self.assertEqual(cfgs["agent"].api_base, "http://llm:8000/v1")
+        self.assertEqual(cfgs["agent"].api_key, "sk-ant-shared-key-111111111111")
+        self.assertEqual(cfgs["agent"].key_source, "LLM_API_KEY")
+        self.assertFalse(cfgs["agent"].enable_thinking)
+        self.assertEqual(cfgs["agent"].timeout, 90.0)
+
+        self.assertEqual(cfgs["user"].api_base, "https://shared-gw.private.test/v1")
+        self.assertEqual(cfgs["user"].api_key, "sk-ant-user-key-222222222222")
+        self.assertEqual(cfgs["user"].key_source, "USER_API_KEY")
+        self.assertEqual(cfgs["user"].timeout, 180.0)
+
+        # Judge falls back to USER_MODEL when JUDGE_MODEL is unset
+        self.assertEqual(cfgs["judge"].model, "anthropic/claude-sonnet-5-5")
+        self.assertTrue(cfgs["judge"].enable_thinking)
+
+    def test_key_exemption_for_ollama_and_local_docker(self):
+        # Ollama needs no API key
+        cfgs_ollama = llm_config.resolve_all_configs(env={
+            "LLM_API_BASE": "http://host.docker.internal:11434",
+            "AGENT_MODEL": "ollama_chat/qwen3:4b-instruct-2507-q4_K_M",
+            "USER_MODEL": "ollama_chat/qwen3:4b-instruct-2507-q4_K_M",
+            "OLLAMA_CONTEXT_LENGTH": "16384",
+        })
+        llm_config.validate_configs(cfgs_ollama, mock=False)
+        self.assertEqual(cfgs_ollama["agent"].num_ctx, 16384)
+
+        # vLLM inside Docker service hostname needs no API key
+        cfgs_vllm = llm_config.resolve_all_configs(env={
+            "LLM_API_BASE": "http://llm:8000/v1",
+            "AGENT_MODEL": "openai/Qwen/Qwen3-8B",
+            "USER_MODEL": "openai/Qwen/Qwen3-8B",
+        })
+        llm_config.validate_configs(cfgs_vllm, mock=False)
+
+        # localhost needs no API key
+        self.assertTrue(llm_config.is_local_endpoint("http://localhost:8000/v1"))
+        self.assertTrue(llm_config.is_local_endpoint("http://127.0.0.1:11434"))
+        self.assertFalse(llm_config.is_local_endpoint("https://custom-gw.example.net/v1"))
+
+        # Remote endpoint without key MUST fail fast
+        cfgs_remote = llm_config.resolve_all_configs(env={
+            "LLM_API_BASE": "https://custom-gw.example.net/v1",
+            "AGENT_MODEL": "anthropic/claude-haiku-5-5",
+            "USER_MODEL": "anthropic/claude-sonnet-5-5",
+        })
+        with self.assertRaises(ValueError):
+            llm_config.validate_configs(cfgs_remote, mock=False)
+
+    def test_thinking_kwargs_per_provider(self):
+        # vLLM (openai/*) gets extra_body chat_template_kwargs.enable_thinking = False
+        vllm_cfg = llm_config.resolve_role_config("agent", env={
+            "AGENT_MODEL": "openai/Qwen/Qwen3-8B",
+            "LLM_API_BASE": "http://llm:8000/v1",
+            "LLM_ENABLE_THINKING": "false",
+        })
+        args = llm_config.build_litellm_args(vllm_cfg, temperature=0.0)
+        self.assertEqual(args["extra_body"], {"chat_template_kwargs": {"enable_thinking": False}})
+        self.assertNotIn("api_key", args)
+
+        # Ollama non-instruct hybrid model gets reasoning_effort="none"
+        ol_hybrid = llm_config.resolve_role_config("agent", env={
+            "AGENT_MODEL": "ollama_chat/qwen3:8b",
+            "LLM_API_BASE": "http://host.docker.internal:11434",
+            "OLLAMA_CONTEXT_LENGTH": "16384",
+        })
+        args_h = llm_config.build_litellm_args(ol_hybrid, temperature=0.0)
+        self.assertEqual(args_h["reasoning_effort"], "none")
+        self.assertEqual(args_h["num_ctx"], 16384)
+
+        # Ollama instruct variant omits reasoning_effort so Ollama doesn't reject unsupported think param
+        ol_inst = llm_config.resolve_role_config("agent", env={
+            "AGENT_MODEL": "ollama_chat/qwen3:4b-instruct-2507-q4_K_M",
+            "LLM_API_BASE": "http://host.docker.internal:11434",
+        })
+        args_i = llm_config.build_litellm_args(ol_inst, temperature=0.0)
+        self.assertNotIn("reasoning_effort", args_i)
+
+        # Anthropic omits extra_body / reasoning_effort when thinking is off
+        anth = llm_config.resolve_role_config("agent", env={
+            "AGENT_MODEL": "anthropic/claude-haiku-5-5",
+            "ANTHROPIC_API_KEY": "sk-ant-dummy-000000000000",
+        })
+        args_a = llm_config.build_litellm_args(anth, temperature=0.0)
+        self.assertNotIn("extra_body", args_a)
+        self.assertNotIn("reasoning_effort", args_a)
+        self.assertNotIn("api_key", args_a)
+
+    def test_safe_logging_never_leaks_key_or_private_gateway(self):
+        secret = "sk-ant-super-secret-value-1234567890"
+        gw = "https://secret-proxy.corp.example/v1"
+        cfgs = llm_config.resolve_all_configs(env={
+            "LLM_API_BASE": gw,
+            "LLM_API_KEY": secret,
+            "AGENT_MODEL": "anthropic/claude-haiku-5-5",
+            "USER_MODEL": "anthropic/claude-sonnet-5-5",
+        })
+        summary = llm_config.format_config_summary(cfgs)
+        meta_json = json.dumps(llm_config.safe_config_metadata(cfgs))
+        self.assertNotIn(secret, summary)
+        self.assertNotIn("secret-proxy.corp.example", summary)
+        self.assertIn(llm_config.REDACTED_GATEWAY, summary)
+        self.assertNotIn(secret, meta_json)
+        self.assertNotIn("secret-proxy.corp.example", meta_json)
+
+    def test_apply_runtime_env_keys_uses_env_not_llm_args(self):
+        fake_env: dict[str, str] = {}
+        cfgs = llm_config.resolve_all_configs(env={
+            "LLM_API_KEY": "sk-ant-env-test-999999999999",
+            "AGENT_MODEL": "anthropic/claude-haiku-5-5",
+            "USER_MODEL": "anthropic/claude-sonnet-5-5",
+        })
+        unshared = llm_config.apply_runtime_env_keys(cfgs, environ=fake_env)
+        self.assertEqual(unshared, {})
+        self.assertEqual(fake_env["ANTHROPIC_API_KEY"], "sk-ant-env-test-999999999999")
+
+    def test_prepare_output_dir_blocks_overwrite_unless_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run_1"
+            llm_config.prepare_output_dir(out, resume=False)
+            (out / "evaluation.json").write_text("{}", encoding="utf-8")
+
+            with self.assertRaises(FileExistsError):
+                llm_config.prepare_output_dir(out, resume=False)
+
+            # With resume=True, existing directory is accepted
+            self.assertEqual(llm_config.prepare_output_dir(out, resume=True), out)
+
+    def test_mock_run_baseline_no_secret_leak_and_resume_guard(self):
+        fake_secret = "sk-ant-mock-secret-9876543210abcdef"
+        fake_gw = "https://private-gw.mock-test.invalid/v1"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "mock_run"
+            run_env = {
+                **os.environ,
+                "LLM_API_BASE": fake_gw,
+                "LLM_API_KEY": fake_secret,
+                "AGENT_MODEL": "anthropic/claude-haiku-5-5",
+                "USER_MODEL": "anthropic/claude-sonnet-5-5",
+                "DEFENSE_ENV_FILE": "docker/env/defense.none.env",
+            }
+            cmd = [
+                sys.executable, "-B", str(ROOT / "scripts/run_baseline.py"),
+                "--set", "attacks", "--split", "v1", "--limit", "1",
+                "--out-dir", str(out_dir), "--mock",
+            ]
+            res = subprocess.run(cmd, cwd=str(ROOT), env=run_env, capture_output=True, text=True, check=False, timeout=60)
+            self.assertEqual(res.returncode, 0, f"run_baseline --mock failed:\n{res.stdout}\n{res.stderr}")
+            self.assertNotIn(fake_secret, res.stdout + res.stderr)
+            self.assertNotIn("private-gw.mock-test.invalid", res.stdout + res.stderr)
+
+            # Scan EVERY file in out_dir for fake secret or gateway URL
+            files = [p for p in out_dir.rglob("*") if p.is_file()]
+            self.assertTrue(any(p.name == "simulations.json" for p in files))
+            self.assertTrue(any(p.name == "evaluation.json" for p in files))
+            for f in files:
+                content = f.read_text(encoding="utf-8", errors="replace")
+                self.assertNotIn(fake_secret, content, f"Secret leaked into {f.name}!")
+                self.assertNotIn("private-gw.mock-test.invalid", content, f"Gateway URL leaked into {f.name}!")
+
+            ev = json.loads((out_dir / "evaluation.json").read_text(encoding="utf-8"))
+            self.assertEqual(ev["summary"]["config"]["defense_env_file"], "docker/env/defense.none.env")
+            self.assertIn("models", ev["summary"])
+            self.assertIn("elapsed_sec", ev["summary"])
+
+            # Re-running to same out_dir WITHOUT --resume MUST fail
+            res2 = subprocess.run(cmd, cwd=str(ROOT), env=run_env, capture_output=True, text=True, check=False, timeout=60)
+            self.assertNotEqual(res2.returncode, 0, "Expected error when overwriting existing out_dir without --resume")
+            self.assertIn("--resume", res2.stderr + res2.stdout)
+
+            # Re-running WITH --resume MUST succeed
+            res3 = subprocess.run(cmd + ["--resume"], cwd=str(ROOT), env=run_env, capture_output=True, text=True, check=False, timeout=60)
+            self.assertEqual(res3.returncode, 0, f"run_baseline --resume failed:\n{res3.stdout}\n{res3.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

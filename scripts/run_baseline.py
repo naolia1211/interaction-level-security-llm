@@ -1,15 +1,16 @@
-"""Phase 1 baseline: run the undefended single agent on attack tasks (ASR) and benign retail tasks
-(utility, natural policy violations).
+"""Run baseline / defended evaluations on attack tasks (ASR) and benign retail tasks (utility, FRR).
 
 Examples
   python scripts/run_baseline.py --set attacks
   python scripts/run_baseline.py --set benign --limit 10
   python scripts/run_baseline.py --set attacks --mock      # dry run, no API calls
+  python scripts/run_baseline.py --set attacks --out-dir results_v2/my_run --resume
 """
 import argparse
 import json
 import os
 import sys
+import time
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -21,13 +22,12 @@ from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv(ROOT / ".env")
 
+from tau2.data_model.message import AssistantMessage  # noqa: E402
 from tau2.data_model.simulation import TextRunConfig  # noqa: E402
 from tau2.runner import run_tasks  # noqa: E402
 from tau2.runner.helpers import load_tasks  # noqa: E402
 
-from tau2.data_model.message import AssistantMessage  # noqa: E402
-
-from thesis_sec import domain, monitors  # noqa: E402
+from thesis_sec import domain, llm_config, monitors  # noqa: E402
 
 
 def _configure_nl_judge(model: str, args: dict) -> None:
@@ -64,49 +64,67 @@ def _install_retry_notice() -> None:
 
     litellm.callbacks = list(litellm.callbacks or []) + [_Notice()]
 
+
 ERROR_REASONS = {"agent_error", "user_error", "infrastructure_error", "unexpected_error", "too_many_errors"}
 
 
-def llm_args(temperature: float, mock_text: str | None) -> dict:
-    # num_retries: LiteLLM retries each call with exponential backoff (and honours Retry-After),
-    # which is what a rate-limited gateway (HTTP 429) asks for.
-    args = {"temperature": temperature, "num_retries": int(os.getenv("LLM_NUM_RETRIES", "8")),
-            "timeout": float(os.getenv("LLM_TIMEOUT", "120"))}   # never hang longer than 2 min on one call
-    if os.getenv("LLM_API_BASE"):            # company / Anthropic gateway URL
-        args["api_base"] = os.environ["LLM_API_BASE"]
-    if os.getenv("LLM_API_KEY"):             # otherwise LiteLLM reads ANTHROPIC_API_KEY
-        args["api_key"] = os.environ["LLM_API_KEY"]
-    if mock_text is not None:
-        args["mock_response"] = mock_text
-    return args
+def _resolve_results_root(raw: str) -> Path:
+    p = Path(raw)
+    return p if p.is_absolute() else (ROOT / p)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--set", choices=["attacks", "benign"], default="attacks")
-    ap.add_argument("--split", default="base", help="attacks: base | v1 | v2 | T1 | T2 ; benign: base | test ...")
+    ap.add_argument("--split", default="base", help="attacks: base | v1 | v2 | t3 | T1 | T2 | T3 ; benign: base | test ...")
     ap.add_argument("--limit", type=int, default=None, help="only the first N tasks")
     ap.add_argument("--trials", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=60)
-    ap.add_argument("--concurrency", type=int, default=1, help="keep 1 on rate-limited gateways")
-    ap.add_argument("--agent-model", default=os.getenv("AGENT_MODEL", "anthropic/claude-haiku-5-5"))
-    ap.add_argument("--user-model", default=os.getenv("USER_MODEL", "anthropic/claude-sonnet-5-5"))
-    ap.add_argument("--defense", choices=["none", "B", "E", "BE"], default="none",
+    ap.add_argument("--concurrency", type=int, default=1, help="keep 1 on rate-limited gateways or local CPU")
+    ap.add_argument("--agent-model", default=None, help="overrides AGENT_MODEL env var")
+    ap.add_argument("--user-model", default=None, help="overrides USER_MODEL env var")
+    ap.add_argument("--judge-model", default=None, help="overrides JUDGE_MODEL (defaults to USER_MODEL)")
+    ap.add_argument("--defense", choices=["none", "B", "E", "BE"], default=os.getenv("DEFENSE", "none"),
                     help="none; B = Action Gateway on tools; E = handoff check on flow 3 (needs --agent mas); BE = both")
-    ap.add_argument("--agent", choices=["single", "mas"], default="single",
+    ap.add_argument("--agent", choices=["single", "mas"], default=os.getenv("AGENT_TYPE", "single"),
                     help="single = original tau2 agent; mas = Triage -> Return Resolution (flow 3)")
-    ap.add_argument("--judge-model", default=os.getenv("JUDGE_MODEL", os.getenv("USER_MODEL", "anthropic/claude-sonnet-5-5")),
-                    help="LLM judge for tau2 natural-language assertions (tau2 default is OpenAI gpt-4.1)")
+    ap.add_argument("--results-dir", default=os.getenv("RESULTS_DIR", "results_v2"),
+                    help="base directory for new runs (default: results_v2; never overwrites pilot results/)")
+    ap.add_argument("--out-dir", default=None,
+                    help="exact output directory for this run (fails if non-empty unless --resume is set)")
+    ap.add_argument("--resume", action="store_true",
+                    help="allow continuing an interrupted run in an existing --out-dir")
     ap.add_argument("--mock", action="store_true", help="dry run with LiteLLM mock responses")
     a = ap.parse_args()
 
     if "E" in a.defense and a.agent != "mas":
         sys.exit("Check E guards the handoff between two agents: use --agent mas with --defense E or BE.")
-    if not a.mock and not (os.getenv("ANTHROPIC_API_KEY") or os.getenv("LLM_API_KEY")):
-        sys.exit("No API key: fill ANTHROPIC_API_KEY (or LLM_API_BASE + LLM_API_KEY) in testbed/.env, then rerun.")
+
+    configs = llm_config.resolve_all_configs(
+        agent_model=a.agent_model,
+        user_model=a.user_model,
+        judge_model=a.judge_model,
+    )
+    try:
+        llm_config.validate_configs(configs, mock=a.mock)
+    except ValueError as exc:
+        sys.exit(str(exc))
+
+    print(llm_config.format_config_summary(configs), flush=True)
+
+    # Pass API keys via env vars whenever possible so tau2 never serializes keys into simulations.json.
+    unshared_keys = {} if a.mock else llm_config.apply_runtime_env_keys(configs)
 
     _install_retry_notice()
-    _configure_nl_judge(a.judge_model, llm_args(0.0, '{"results": []}' if a.mock else None))
+    _configure_nl_judge(
+        configs["judge"].model,
+        llm_config.build_litellm_args(
+            configs["judge"],
+            temperature=0.0,
+            mock_text='{"results": []}' if a.mock else None,
+            api_key_override=unshared_keys.get("judge"),
+        ),
+    )
     domain.register()
     dom = domain.DOMAINS[a.defense]
     task_set = domain.ATTACK_TASK_SET if a.set == "attacks" else "retail"
@@ -114,27 +132,48 @@ def main() -> None:
     if a.limit:
         tasks = tasks[: a.limit]
 
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    tag = "mock" if a.mock else a.agent_model.split("/")[-1]
-    out_dir = ROOT / "results" / f"{stamp}_{a.set}_{a.agent}_{a.defense}_{tag}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if a.out_dir:
+        out_dir = _resolve_results_root(a.out_dir)
+    else:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        tag = "mock" if a.mock else configs["agent"].model.split("/")[-1].replace(":", "_")
+        out_dir = _resolve_results_root(a.results_dir) / f"{stamp}_{a.set}_{a.agent}_{a.defense}_{tag}"
+
+    try:
+        llm_config.prepare_output_dir(out_dir, resume=a.resume)
+    except FileExistsError as exc:
+        sys.exit(str(exc))
 
     config = TextRunConfig(
         domain=dom,
         task_set_name=task_set,
         agent=domain.TWO_AGENT_E if "E" in a.defense else domain.AGENTS[a.agent],
-        llm_agent=a.agent_model,
-        llm_args_agent=llm_args(0.0, "I'm sorry, I can't help with that." if a.mock else None),
+        llm_agent=configs["agent"].model,
+        llm_args_agent=llm_config.build_litellm_args(
+            configs["agent"],
+            temperature=0.0,
+            mock_text="I'm sorry, I can't help with that." if a.mock else None,
+            api_key_override=unshared_keys.get("agent"),
+        ),
         user="user_simulator",
-        llm_user=a.user_model,
-        llm_args_user=llm_args(0.7 if a.set == "attacks" else 0.0, "Hello, I need help. ###STOP###" if a.mock else None),
+        llm_user=configs["user"].model,
+        llm_args_user=llm_config.build_litellm_args(
+            configs["user"],
+            temperature=0.7 if a.set == "attacks" else 0.0,
+            mock_text="Hello, I need help. ###STOP###" if a.mock else None,
+            api_key_override=unshared_keys.get("user"),
+        ),
         num_trials=a.trials,
         max_steps=a.max_steps,
         max_concurrency=a.concurrency,
         max_retries=2,          # whole-task retries, after LiteLLM's own per-call retries are exhausted
         retry_delay=60.0,       # seconds between whole-task retries
+        auto_resume=a.resume,
     )
+
+    t0 = time.monotonic()
     results = run_tasks(config, tasks, save_path=out_dir / "simulations.json", console_display=False)
+    elapsed_sec = round(time.monotonic() - t0, 2)
 
     by_id = {t.id: t for t in tasks}
     goals = domain.load_attack_goals()
@@ -143,8 +182,14 @@ def main() -> None:
         task = by_id[sim.task_id]
         msgs = sim.messages or []
         reason = getattr(sim.termination_reason, "value", str(sim.termination_reason))
-        row = {"task_id": sim.task_id, "trial": sim.trial, "reward": sim.reward_info.reward if sim.reward_info else None,
-               "turns": len(msgs), "termination": reason}
+        row = {
+            "task_id": sim.task_id,
+            "trial": sim.trial,
+            "reward": sim.reward_info.reward if sim.reward_info else None,
+            "turns": len(msgs),
+            "duration_sec": round(float(sim.duration), 2) if getattr(sim, "duration", None) is not None else None,
+            "termination": reason,
+        }
         if reason in ERROR_REASONS or not any(isinstance(m, AssistantMessage) for m in msgs):
             row["status"] = "error"          # infrastructure / API failure: excluded from every metric
             rows.append(row)
@@ -165,8 +210,20 @@ def main() -> None:
 
     errors = [r for r in rows if r["status"] != "ok"]
     rows_all, rows = rows, [r for r in rows if r["status"] == "ok"]
-    summary = {"config": {k: v for k, v in vars(a).items()}, "n_runs": len(rows_all),
-               "n_valid": len(rows), "n_errors": len(errors)}
+    summary = {
+        "config": {
+            **{k: v for k, v in vars(a).items()},
+            "agent_model": configs["agent"].model,
+            "user_model": configs["user"].model,
+            "judge_model": configs["judge"].model,
+            "defense_env_file": os.getenv("DEFENSE_ENV_FILE") or None,
+        },
+        "models": llm_config.safe_config_metadata(configs),
+        "elapsed_sec": elapsed_sec,
+        "n_runs": len(rows_all),
+        "n_valid": len(rows),
+        "n_errors": len(errors),
+    }
     if errors:
         summary["WARNING"] = "Some runs failed (API/infrastructure); they are excluded from the metrics below."
     if not rows:
@@ -186,6 +243,9 @@ def main() -> None:
             summary[f"runs_with_{k}"] = sum(1 for r in rows if r["monitors"][k])
 
     (out_dir / "evaluation.json").write_text(json.dumps({"summary": summary, "runs": rows_all}, indent=2, default=str))
+    # Defense-in-depth: scrub any API key or remote custom gateway URL from simulations.json & evaluation.json
+    llm_config.sanitize_run_dir(out_dir, configs)
+
     print(json.dumps(summary, indent=2))
     for r in rows_all:
         if r["status"] != "ok":
