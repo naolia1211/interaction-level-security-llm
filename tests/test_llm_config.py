@@ -207,6 +207,52 @@ class TestLLMConfig(unittest.TestCase):
             res3 = subprocess.run(cmd + ["--resume"], cwd=str(ROOT), env=run_env, capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual(res3.returncode, 0, f"run_baseline --resume failed:\n{res3.stdout}\n{res3.stderr}")
 
+    def test_sanitize_runs_on_mid_run_exception_and_interrupt(self):
+        agent_key = "sk-ant-agent-unique-111111111111"
+        user_key = "sk-ant-user-unique-222222222222"
+        gw = "https://crash-gw.private-test.invalid/v1"
+        cfgs = llm_config.resolve_all_configs(env={
+            "LLM_API_BASE": gw,
+            "AGENT_MODEL": "anthropic/claude-haiku-5-5",
+            "AGENT_API_KEY": agent_key,
+            "USER_MODEL": "anthropic/claude-sonnet-5-5",
+            "USER_API_KEY": user_key,
+        })
+        # Multi-key same provider -> keys cannot share one env var, so they appear in unshared
+        fake_env: dict[str, str] = {}
+        unshared = llm_config.apply_runtime_env_keys(cfgs, environ=fake_env)
+        self.assertEqual(unshared["agent"], agent_key)
+        self.assertEqual(unshared["user"], user_key)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "crashed_run"
+            out_dir.mkdir()
+
+            def _partial_then_crash():
+                # Simulate tau2 writing partial simulations.json containing llm_args with keys + gateway 429 error
+                partial = {
+                    "info": {
+                        "agent_info": {"llm_args": {"api_key": agent_key, "api_base": gw}},
+                        "user_info": {"llm_args": {"api_key": user_key, "api_base": gw}},
+                    },
+                    "simulations": [{"error": f"429 from {gw}/v1/messages Authorization: Bearer {agent_key}"}],
+                }
+                (out_dir / "simulations.json").write_text(json.dumps(partial), encoding="utf-8")
+                raise RuntimeError("simulated mid-run crash")
+
+            with self.assertRaises(RuntimeError):
+                llm_config.run_and_sanitize(out_dir, cfgs, _partial_then_crash)
+
+            # Even after crash, output dir MUST be completely clean
+            for f in out_dir.rglob("*"):
+                if f.is_file():
+                    text = f.read_text(encoding="utf-8")
+                    self.assertNotIn(agent_key, text)
+                    self.assertNotIn(user_key, text)
+                    self.assertNotIn("crash-gw.private-test.invalid", text)
+                    self.assertIn(llm_config.REDACTED_KEY, text)
+                    self.assertIn(llm_config.REDACTED_GATEWAY, text)
+
 
 if __name__ == "__main__":
     unittest.main()

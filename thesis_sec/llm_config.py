@@ -12,20 +12,27 @@ Variable resolution priority (highest to lowest) per role in {AGENT, USER, JUDGE
   - Timeout  : <ROLE>_TIMEOUT  > LLM_TIMEOUT > 120
 
 Secret safety:
-  - API keys are passed to LiteLLM via process environment variables (or transient per-call injection
-    when two roles on the same provider use different keys), NEVER stored in TextRunConfig.llm_args_*.
-  - `sanitize_run_dir` scrubs any residual api_key, Bearer token, or remote custom gateway URL
-    from simulations.json and other JSON/JSONL artifacts as defense-in-depth.
+  - Normal case (all roles sharing a provider use the same key): API keys are exported to process
+    environment variables (ANTHROPIC_API_KEY / OPENAI_API_KEY) and NEVER placed in
+    TextRunConfig.llm_args_*.
+  - Multi-key same-provider edge case (e.g., AGENT_API_KEY != USER_API_KEY while both target
+    anthropic/*): LiteLLM cannot distinguish two keys via one env var, so those unshared role keys
+    are passed via llm_args during execution and protected by `run_and_sanitize()` which runs
+    `sanitize_run_dir()` unconditionally in a `finally` block (including on exceptions, SIGINT /
+    Ctrl+C, and SIGTERM) as well as at the start of every `--resume` run.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import signal
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, TypeVar
 from urllib.parse import urlparse
+
+T = TypeVar("T")
 
 ROLES = ("agent", "user", "judge")
 
@@ -233,8 +240,10 @@ def apply_runtime_env_keys(
 ) -> dict[str, str]:
     """Configure provider env vars so LiteLLM reads API keys from env instead of TextRunConfig.llm_args.
 
-    Returns a mapping `{role: api_key}` ONLY for roles that could not share a single provider env var
-    (e.g. two roles using the same provider with two different keys).
+    Returns a mapping `{role: api_key}` ONLY for the edge case where multiple roles target the same
+    provider with DIFFERENT keys (e.g., AGENT_API_KEY != USER_API_KEY both on anthropic/*). Those
+    keys must be passed via llm_args and are scrubbed from disk by `run_and_sanitize()` in `finally`
+    (on normal exit, exception, SIGINT/SIGTERM) and at the start of every `--resume`.
     """
     target_env = os.environ if environ is None else environ
     by_var: dict[str, list[RoleLLMConfig]] = {}
@@ -419,3 +428,35 @@ def sanitize_run_dir(out_dir: Path, configs: Mapping[str, RoleLLMConfig]) -> lis
             path.write_text(new_text, encoding="utf-8")
             touched.append(path)
     return touched
+
+
+def run_and_sanitize(
+    out_dir: Path,
+    configs: Mapping[str, RoleLLMConfig],
+    fn: Callable[[], T],
+) -> T:
+    """Execute `fn` and unconditionally run `sanitize_run_dir` in `finally` (errors, Ctrl+C, SIGTERM)."""
+    prev_sigterm = None
+    installed = False
+
+    def _handle_sigterm(signum, frame):
+        raise KeyboardInterrupt("Received SIGTERM")
+
+    try:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed = True
+    except (ValueError, OSError):
+        # Not on main thread; still protected by try/finally for exceptions and SIGINT
+        pass
+
+    try:
+        return fn()
+    finally:
+        if installed and prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
+        if out_dir.exists():
+            sanitize_run_dir(out_dir, configs)

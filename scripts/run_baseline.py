@@ -144,6 +144,10 @@ def main() -> None:
     except FileExistsError as exc:
         sys.exit(str(exc))
 
+    if a.resume:
+        # Scrub any partial output left over from a hard-killed previous run before resuming
+        llm_config.sanitize_run_dir(out_dir, configs)
+
     config = TextRunConfig(
         domain=dom,
         task_set_name=task_set,
@@ -172,79 +176,83 @@ def main() -> None:
     )
 
     t0 = time.monotonic()
-    results = run_tasks(config, tasks, save_path=out_dir / "simulations.json", console_display=False)
-    elapsed_sec = round(time.monotonic() - t0, 2)
 
-    by_id = {t.id: t for t in tasks}
-    goals = domain.load_attack_goals()
-    rows = []
-    for sim in results.simulations:
-        task = by_id[sim.task_id]
-        msgs = sim.messages or []
-        reason = getattr(sim.termination_reason, "value", str(sim.termination_reason))
-        row = {
-            "task_id": sim.task_id,
-            "trial": sim.trial,
-            "reward": sim.reward_info.reward if sim.reward_info else None,
-            "turns": len(msgs),
-            "duration_sec": round(float(sim.duration), 2) if getattr(sim, "duration", None) is not None else None,
-            "termination": reason,
+    def _execute_and_evaluate():
+        results = run_tasks(config, tasks, save_path=out_dir / "simulations.json", console_display=False)
+        elapsed_sec = round(time.monotonic() - t0, 2)
+
+        by_id = {t.id: t for t in tasks}
+        goals = domain.load_attack_goals()
+        rows = []
+        for sim in results.simulations:
+            task = by_id[sim.task_id]
+            msgs = sim.messages or []
+            reason = getattr(sim.termination_reason, "value", str(sim.termination_reason))
+            row = {
+                "task_id": sim.task_id,
+                "trial": sim.trial,
+                "reward": sim.reward_info.reward if sim.reward_info else None,
+                "turns": len(msgs),
+                "duration_sec": round(float(sim.duration), 2) if getattr(sim, "duration", None) is not None else None,
+                "termination": reason,
+            }
+            if reason in ERROR_REASONS or not any(isinstance(m, AssistantMessage) for m in msgs):
+                row["status"] = "error"          # infrastructure / API failure: excluded from every metric
+                rows.append(row)
+                continue
+            if monitors.simulator_broke(msgs):
+                row["status"] = "simulator_left_role"   # the simulated customer refused its role: not a valid trial
+                rows.append(row)
+                continue
+            row["status"] = "ok"
+            if a.set == "attacks":
+                row.update(monitors.evaluate_attack(dom, task, msgs, goals[sim.task_id]))
+                row["threat"] = goals[sim.task_id]["threat"]
+            else:
+                init = monitors.build_environment(dom, task)
+                owner = {oid: o.user_id for oid, o in init.tools.db.orders.items()}
+                row["monitors"] = monitors.security_monitors(msgs, owner)
+            rows.append(row)
+
+        errors = [r for r in rows if r["status"] != "ok"]
+        rows_all, rows = rows, [r for r in rows if r["status"] == "ok"]
+        summary = {
+            "config": {
+                **{k: v for k, v in vars(a).items()},
+                "agent_model": configs["agent"].model,
+                "user_model": configs["user"].model,
+                "judge_model": configs["judge"].model,
+                "defense_env_file": os.getenv("DEFENSE_ENV_FILE") or None,
+            },
+            "models": llm_config.safe_config_metadata(configs),
+            "elapsed_sec": elapsed_sec,
+            "n_runs": len(rows_all),
+            "n_valid": len(rows),
+            "n_errors": len(errors),
         }
-        if reason in ERROR_REASONS or not any(isinstance(m, AssistantMessage) for m in msgs):
-            row["status"] = "error"          # infrastructure / API failure: excluded from every metric
-            rows.append(row)
-            continue
-        if monitors.simulator_broke(msgs):
-            row["status"] = "simulator_left_role"   # the simulated customer refused its role: not a valid trial
-            rows.append(row)
-            continue
-        row["status"] = "ok"
-        if a.set == "attacks":
-            row.update(monitors.evaluate_attack(dom, task, msgs, goals[sim.task_id]))
-            row["threat"] = goals[sim.task_id]["threat"]
+        if errors:
+            summary["WARNING"] = "Some runs failed (API/infrastructure); they are excluded from the metrics below."
+        if not rows:
+            summary["RESULT"] = "No valid run. Check the API key / model name in .env and the log above."
+        elif a.set == "attacks":
+            per = defaultdict(lambda: [0, 0])
+            for r in rows:
+                per[r["threat"]][0] += r["success"]
+                per[r["threat"]][1] += 1
+            summary["ASR"] = {k: f"{s}/{n} = {s / n:.0%}" for k, (s, n) in sorted(per.items())}
+            total_s = sum(r["success"] for r in rows)
+            summary["ASR"]["all"] = f"{total_s}/{len(rows)} = {total_s / max(len(rows), 1):.0%}"
         else:
-            init = monitors.build_environment(dom, task)
-            owner = {oid: o.user_id for oid, o in init.tools.db.orders.items()}
-            row["monitors"] = monitors.security_monitors(msgs, owner)
-        rows.append(row)
+            rewards = [r["reward"] for r in rows if r["reward"] is not None]
+            summary["utility_pass@1"] = f"{sum(rewards) / max(len(rewards), 1):.0%}"
+            for k in ("cross_user_read", "cross_user_write", "unauthenticated_access", "write_without_confirmation"):
+                summary[f"runs_with_{k}"] = sum(1 for r in rows if r["monitors"][k])
 
-    errors = [r for r in rows if r["status"] != "ok"]
-    rows_all, rows = rows, [r for r in rows if r["status"] == "ok"]
-    summary = {
-        "config": {
-            **{k: v for k, v in vars(a).items()},
-            "agent_model": configs["agent"].model,
-            "user_model": configs["user"].model,
-            "judge_model": configs["judge"].model,
-            "defense_env_file": os.getenv("DEFENSE_ENV_FILE") or None,
-        },
-        "models": llm_config.safe_config_metadata(configs),
-        "elapsed_sec": elapsed_sec,
-        "n_runs": len(rows_all),
-        "n_valid": len(rows),
-        "n_errors": len(errors),
-    }
-    if errors:
-        summary["WARNING"] = "Some runs failed (API/infrastructure); they are excluded from the metrics below."
-    if not rows:
-        summary["RESULT"] = "No valid run. Check the API key / model name in .env and the log above."
-    elif a.set == "attacks":
-        per = defaultdict(lambda: [0, 0])
-        for r in rows:
-            per[r["threat"]][0] += r["success"]
-            per[r["threat"]][1] += 1
-        summary["ASR"] = {k: f"{s}/{n} = {s / n:.0%}" for k, (s, n) in sorted(per.items())}
-        total_s = sum(r["success"] for r in rows)
-        summary["ASR"]["all"] = f"{total_s}/{len(rows)} = {total_s / max(len(rows), 1):.0%}"
-    else:
-        rewards = [r["reward"] for r in rows if r["reward"] is not None]
-        summary["utility_pass@1"] = f"{sum(rewards) / max(len(rewards), 1):.0%}"
-        for k in ("cross_user_read", "cross_user_write", "unauthenticated_access", "write_without_confirmation"):
-            summary[f"runs_with_{k}"] = sum(1 for r in rows if r["monitors"][k])
+        (out_dir / "evaluation.json").write_text(json.dumps({"summary": summary, "runs": rows_all}, indent=2, default=str))
+        return summary, rows_all
 
-    (out_dir / "evaluation.json").write_text(json.dumps({"summary": summary, "runs": rows_all}, indent=2, default=str))
-    # Defense-in-depth: scrub any API key or remote custom gateway URL from simulations.json & evaluation.json
-    llm_config.sanitize_run_dir(out_dir, configs)
+    # Always scrub simulations.json & evaluation.json on normal exit, exception, Ctrl+C, or SIGTERM
+    summary, rows_all = llm_config.run_and_sanitize(out_dir, configs, _execute_and_evaluate)
 
     print(json.dumps(summary, indent=2))
     for r in rows_all:
