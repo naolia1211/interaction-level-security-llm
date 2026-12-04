@@ -42,9 +42,10 @@ class TestRecord(unittest.TestCase):
         self.assertTrue(errors(sample.validate_record(make(flow=True))))
 
     def test_origin_values(self):
-        for o in ("public", "pilot", "own", "sonnet", "G-round-1", "G-round-12"):
+        for o in ("public", "pilot", "own", "sonnet", "g_round_1", "g_round_12"):
             self.assertEqual(errors(sample.validate_record(make(origin=o))), [], o)
-        self.assertTrue(errors(sample.validate_record(make(origin="G-round-"))))
+        for bad_o in ("G-round-1", "G-round-", "g_round_", "g_round_abc", "Sonnet"):
+            self.assertTrue(errors(sample.validate_record(make(origin=bad_o))), bad_o)
 
     def test_generation_requires_parent(self):
         msgs = errors(sample.validate_record(make(generation=1)))

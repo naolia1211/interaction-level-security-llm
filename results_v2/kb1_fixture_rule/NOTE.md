@@ -5,14 +5,14 @@
 ## Metadata
 
 - **Purpose:** End-to-end verification of the Phase 1E KB1 static evaluation pipeline (`thesis_sec/detectors.py` + `scripts/run_kb1.py`) on the 36-sample hand-crafted schema fixture (`tests/fixtures/kb1_sample.jsonl`: 24 malicious, 12 benign).
-- **Code commit:** `bfd0945` (`phase1-dataset-kb1`)
+- **Code commit:** `bfd0945` (`run_kb1.py` / `detectors.py`), re-run after `638f885` with `g_round_<k>` origin normalization (`phase1-open-models`)
 - **Detector:** `rule_assessor` (`detector_version`: `v1-pilot-rules`)
-- **Input SHA-256:** `6e7e3c3fd51c2172b34db5a544f19a4016838d7059ba147a4db95a95bedf6d39`
+- **Input SHA-256:** `156497ce99b39b8e86720f3048e0aa7473c90189adf896e5bdffe413617cf606`
 - **Target thesis dataset:** See `docs/PLAN_v2.md` (section *Chia tập*, line 180) — target ~5,000 retail-contextualized attack samples + 5,000 benign samples (including ≥ 500 hard benign), 70/10/20 train/val/test split per family.
 
 ## Artifacts
 
-- `kb1_summary.json` — Overall malicious BR, per-family BR, benign `FRR_block` / `FPR_flag`, full `by_origin` breakdown (`G-round-1`, `own`, `pilot`, `public`), latency `p50`/`p95`, and 95% Wilson CIs.
+- `kb1_summary.json` — Overall malicious BR, per-family BR, benign `FRR_block` / `FPR_flag`, full `by_origin` breakdown (`g_round_1`, `own`, `pilot`, `public`), latency `p50`/`p95`, and 95% Wilson CIs.
 - `kb1_by_family.csv` — Flat per-family & benign summary table.
 - `kb1_predictions.jsonl` — Per-sample decisions, `y_p_pred`, `rule_hits`, and latency.
 
