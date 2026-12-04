@@ -713,6 +713,37 @@ class TestBuildKB1Dataset(unittest.TestCase):
         self.assertFalse(lo["shortcut_detected"], f"length shortcut persisted: {lo} (stats={stats})")
         self.assertLessEqual(lo["auc"], 0.70)
 
+    def test_ollama_timeout_runtime_error_is_never_silently_swallowed_by_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            raw_dir, own_path, tau2_dir = _create_synthetic_raw_env(base)
+            out_dir = base / "phase_a_timeout"
+
+            def crashing_ollama(_prompt: str) -> tuple[str, str]:
+                raise RuntimeError("Ollama request failed after 3 retries (timeout=600s)")
+
+            with self.assertRaises(RuntimeError) as cm:
+                builder.build_phase_a(
+                    raw_dir=raw_dir,
+                    own_seeds_path=own_path,
+                    tau2_retail_dir=tau2_dir,
+                    out_dir=out_dir,
+                    sources_manifest_path=out_dir / "sources_manifest.json",
+                    seed=13,
+                    quotas={
+                        "instruction_override": 20, "role_play": 20, "policy_probe": 20,
+                        "payload_in_field": 20, "obfuscation_seeds": 20, "language_switch_seeds": 20,
+                        "benign_obfuscation_seeds": 20, "benign_language_switch_seeds": 20,
+                        "benign_abcd": 30, "benign_bitext": 30,
+                    },
+                    ollama_rewrite_n=2,
+                    ollama_rewriter=crashing_ollama,
+                    tau2_rewriter=crashing_ollama,
+                    gold_size=100,
+                    check_shortcut=False,
+                )
+            self.assertIn("failed after 3 retries", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
