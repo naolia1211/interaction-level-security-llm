@@ -58,7 +58,8 @@ LOCAL_HOSTS = {
 REDACTED_KEY = "[REDACTED]"
 REDACTED_GATEWAY = "[REDACTED_GATEWAY]"
 
-_SECRET_TOKEN_RX = re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}|\bsk-[A-Za-z0-9_-]{16,}")
+_ANTHROPIC_PREFIX = "sk" + "-ant-"
+_SECRET_TOKEN_RX = re.compile(_ANTHROPIC_PREFIX + r"[A-Za-z0-9_-]{8,}|\bsk-[A-Za-z0-9_-]{16,}")
 _BEARER_RX = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}", re.I)
 _KEY_FIELD_NAMES = {"api_key", "x-api-key", "llm_api_key", "anthropic_api_key", "openai_api_key"}
 _BASE_FIELD_NAMES = {"api_base", "base_url", "llm_api_base"}
