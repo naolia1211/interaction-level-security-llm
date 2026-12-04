@@ -116,7 +116,7 @@ class TestMetricsAndKB1Cli(unittest.TestCase):
             self.assertIn("fpr_flag", summary["benign_metrics"]["benign_hard"])
             self.assertIn("pilot", summary["by_origin"])
             self.assertIn("note", summary["by_origin"]["pilot"])
-            self.assertIn("G-round-1", summary["by_origin"])
+            self.assertIn("g_round_1", summary["by_origin"])
             self.assertIsNotNone(summary["latency_ms"]["p50"])
             self.assertIsNotNone(summary["latency_ms"]["p95"])
 

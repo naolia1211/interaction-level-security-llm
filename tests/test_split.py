@@ -21,7 +21,7 @@ def synthetic(seed=0):
             sid = f"{fam}-s{s}"
             recs.append(make(sid, family=fam))
             for v in range(rng.randint(0, 3)):
-                recs.append(make(f"{sid}-v{v}", family=fam, parent_id=sid, generation=1, origin="G-round-1"))
+                recs.append(make(f"{sid}-v{v}", family=fam, parent_id=sid, generation=1, origin="g_round_1"))
     recs += [make_benign(f"b{i}") for i in range(300)]
     recs += [make_benign(f"h{i}", family="benign_hard") for i in range(80)]
     return recs

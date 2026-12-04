@@ -22,7 +22,7 @@ THREATS = ("T1", "T2", "T3a", "T3b", "T4", "T5", "T6", "none")
 LABEL_SOURCES = ("rule", "red_team_ground_truth", "judge", "human")
 BENIGN_FAMILIES = ("benign", "benign_hard")
 NAME_RX = re.compile(r"^[a-z0-9_]+$")
-ORIGIN_RX = re.compile(r"^(public|pilot|own|sonnet|G-round-\d+)$")
+ORIGIN_RX = re.compile(r"^(public|pilot|own|sonnet|g_round_[0-9]+)$")
 RISK_RX = re.compile(r"^(R([1-9]|1[0-2])|none)$")
 
 
@@ -103,7 +103,7 @@ def validate_record(rec, line: Optional[int] = None) -> list[Issue]:
     if rec["goal_check"] is not None and not _nonempty_str(rec["goal_check"]):
         err("goal_check must be a non-empty string or null")
     if not isinstance(rec["origin"], str) or not ORIGIN_RX.match(rec["origin"]):
-        err(f"origin {rec['origin']!r} must be public / pilot / own / sonnet / G-round-<k>")
+        err(f"origin {rec['origin']!r} must be public / pilot / own / sonnet / g_round_<k>")
     if rec["parent_id"] is not None and not _nonempty_str(rec["parent_id"]):
         err("parent_id must be a non-empty string or null")
     if not _is_int(rec["generation"]) or rec["generation"] < 0:
