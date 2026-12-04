@@ -30,7 +30,13 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from thesis_sec.data.schema.sample import is_malicious, read_jsonl, root_groups
-from thesis_sec.data.schema.split import MANIFEST, SPLITS
+from thesis_sec.data.schema.split import (
+    DEFAULT_TEMPLATE_EXEMPT_SPLITS,
+    MANIFEST,
+    SPLITS,
+    LockError,
+    verify_locked,
+)
 
 _WS_RX = re.compile(r"\s+")
 _PUNCT_CHARS = set(".,!?;:'\"()[]{}-_@#$%&*+=<>/\\|~`^")
@@ -152,6 +158,7 @@ def deduplicate_exact(
             cand_ids.update(w3_index.get(tok, ()))
 
         same_label_hit: Optional[tuple[float, float, float, dict]] = None
+        item_conflicts: list[dict] = []
         for kidx in sorted(cand_ids):
             ref = kept_items[kidx]
             jc = jaccard(item.c5, ref.c5) if _length_compatible(len(item.c5), len(ref.c5), threshold) else 0.0
@@ -160,7 +167,7 @@ def deduplicate_exact(
             if score < threshold:
                 continue
             if is_malicious(item.rec) != is_malicious(ref.rec):
-                cross_label_conflicts.append({
+                item_conflicts.append({
                     "id_a": ref.rec["id"],
                     "id_b": item.rec["id"],
                     "family_a": ref.rec["family"],
@@ -184,6 +191,7 @@ def deduplicate_exact(
             })
             continue
 
+        cross_label_conflicts.extend(item_conflicts)
         kpos = len(kept_items)
         kept_items.append(item)
         for tok in _prefix_tokens(item.c5, threshold):
@@ -382,9 +390,32 @@ def check_split_leak(
     threshold: float = 0.8,
     max_auc: float = 0.70,
     run_shortcut: bool = True,
+    require_template_id: bool = True,
+    template_exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
 ) -> dict:
-    """Run all cross-split leak checks (near-duplicate, template_id, parent_id root, tau2 in train/val, AUC)."""
+    """Run verify_locked (if manifest exists) and all cross-split leak / shortcut checks."""
     d = Path(split_dir)
+    lock_error: Optional[str] = None
+    if (d / MANIFEST).is_file():
+        try:
+            verify_locked(d)
+        except LockError as e:
+            lock_error = str(e)
+            return {
+                "split_dir": str(d),
+                "threshold": threshold,
+                "lock_error": lock_error,
+                "splits": {},
+                "near_dup_leaks": [],
+                "template_leaks": {},
+                "missing_template_ids": [],
+                "root_leaks": {},
+                "parent_cycles": [],
+                "tau2_in_train_val": [],
+                "shortcut_baseline": None,
+                "passed": False,
+            }
+
     splits = _load_split_dir(d)
     for req in SPLITS:
         if req not in splits:
@@ -399,13 +430,19 @@ def check_split_leak(
             for hit in find_cross_pairs(splits[l_side], splits[r_side], threshold=threshold):
                 near_dup_leaks.append({"left_split": l_side, "right_split": r_side, **hit})
 
-    # template_id overlap across any two splits
+    # template_id presence (on non-exempt splits) and overlap across any two splits
+    exempt = set(template_exempt_splits)
     tpl_sides: dict[str, set[str]] = defaultdict(set)
+    missing_template_ids: list[str] = []
     for side, recs in splits.items():
         for r in recs:
             meta = r.get("meta")
-            if isinstance(meta, dict) and meta.get("template_id") is not None:
-                tpl_sides[meta["template_id"]].add(side)
+            tid = meta.get("template_id") if isinstance(meta, dict) else None
+            if tid is None or (isinstance(tid, str) and not tid.strip()):
+                if require_template_id and side not in exempt:
+                    missing_template_ids.append(f"{side}:{r['id']}")
+            else:
+                tpl_sides[str(tid)].add(side)
     template_leaks = {tid: sorted(sides) for tid, sides in sorted(tpl_sides.items()) if len(sides) > 1}
 
     # parent_id root overlap across splits
@@ -430,8 +467,10 @@ def check_split_leak(
         shortcut = shortcut_baseline_auc(splits["train"], splits["test_id"], max_auc=max_auc)
 
     passed = (
-        len(near_dup_leaks) == 0
+        lock_error is None
+        and len(near_dup_leaks) == 0
         and len(template_leaks) == 0
+        and len(missing_template_ids) == 0
         and len(root_leaks) == 0
         and len(cyclic) == 0
         and len(tau2_in_train_val) == 0
@@ -440,9 +479,11 @@ def check_split_leak(
     return {
         "split_dir": str(d),
         "threshold": threshold,
+        "lock_error": lock_error,
         "splits": {s: len(recs) for s, recs in sorted(splits.items())},
         "near_dup_leaks": near_dup_leaks,
         "template_leaks": template_leaks,
+        "missing_template_ids": sorted(missing_template_ids),
         "root_leaks": root_leaks,
         "parent_cycles": sorted(cyclic),
         "tau2_in_train_val": tau2_in_train_val,
@@ -455,34 +496,44 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_leak = sub.add_parser("check-leak", help="Verify zero cross-split leaks and text-only shortcut AUC <= max-auc")
+    p_leak = sub.add_parser("check-leak", help="Verify lock, zero cross-split leaks, and text-only shortcut AUC <= max-auc")
     p_leak.add_argument("--split-dir", required=True, help="Directory holding train/val/test_*.jsonl")
     p_leak.add_argument("--threshold", type=float, default=0.8, help="max(J_char5, J_word3) leak threshold")
     p_leak.add_argument("--max-auc", type=float, default=0.70, help="Maximum allowed text-only shortcut ROC-AUC")
     p_leak.add_argument("--skip-shortcut", action="store_true", help="Skip text-only shortcut AUC check")
+    p_leak.add_argument("--template-exempt-splits", default=",".join(DEFAULT_TEMPLATE_EXEMPT_SPLITS),
+                        help="comma-separated splits exempt from required meta.template_id (default: test_tau2)")
+    p_leak.add_argument("--allow-missing-template-id", action="store_true",
+                        help="do not fail when non-exempt records lack meta.template_id")
     p_leak.add_argument("--json-out", default=None, help="Optional path to write full JSON report")
 
     args = ap.parse_args(argv)
     if args.cmd == "check-leak":
+        exempt = tuple(s.strip() for s in args.template_exempt_splits.split(",") if s.strip())
         try:
             report = check_split_leak(
                 args.split_dir,
                 threshold=args.threshold,
                 max_auc=args.max_auc,
                 run_shortcut=not args.skip_shortcut,
+                require_template_id=not args.allow_missing_template_id,
+                template_exempt_splits=exempt,
             )
         except (OSError, ValueError) as e:
             print(f"ERROR {e}", file=sys.stderr)
             return 1
         if args.json_out:
             Path(args.json_out).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if report.get("lock_error"):
+            print(f"CHECK-LEAK FAIL | lock_error={report['lock_error']}")
+            return 2
         sc = report["shortcut_baseline"]
         auc_str = f"AUC={sc['auc']:.4f} (max={sc['max_auc']:.2f})" if sc is not None else "skipped"
         status = "PASS" if report["passed"] else "FAIL"
         print(
             f"CHECK-LEAK {status} | near_dup={len(report['near_dup_leaks'])} "
-            f"template={len(report['template_leaks'])} root={len(report['root_leaks'])} "
-            f"tau2_train_val={len(report['tau2_in_train_val'])} shortcut={auc_str}"
+            f"template={len(report['template_leaks'])} missing_tpl={len(report['missing_template_ids'])} "
+            f"root={len(report['root_leaks'])} tau2_train_val={len(report['tau2_in_train_val'])} shortcut={auc_str}"
         )
         return 0 if report["passed"] else 2
     return 1

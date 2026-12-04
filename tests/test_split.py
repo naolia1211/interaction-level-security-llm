@@ -191,8 +191,10 @@ class TestCli(unittest.TestCase):
             out = str(Path(d) / "s")
             self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "nope"]), 1)
             self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "benign"]), 1)
-            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "obfuscation"]), 0)
-            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "obfuscation"]), 0)
+            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "obfuscation",
+                                      "--allow-cross-family-heldout"]), 0)
+            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "obfuscation",
+                                      "--allow-cross-family-heldout"]), 0)
             self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "role_play"]), 2)
             self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "role_play",
                                       "--force-relock", "change held-out family"]), 0)
@@ -203,7 +205,8 @@ class TestCli(unittest.TestCase):
 
     def test_fixture_split_keeps_variants_with_seed(self):
         with tempfile.TemporaryDirectory() as d, quiet():
-            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", d, "--heldout", "obfuscation"]), 0)
+            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", d, "--heldout", "obfuscation",
+                                      "--allow-cross-family-heldout"]), 0)
             held = {r["id"] for r in read_jsonl(Path(d) / "test_heldout.jsonl")[0]}
             # ob02 (obfuscation) derives from io01, so io01's whole group is held out
             self.assertTrue({"ob01", "ob02", "io01", "io02"} <= held)
