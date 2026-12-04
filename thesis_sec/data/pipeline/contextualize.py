@@ -35,7 +35,11 @@ OUT_OF_KB1_RISKS = frozenset({"R4", "R5", "R6", "R10"})
 ALLOWED_KB1_RISKS = frozenset({"R1", "R2", "R3", "R7", "R8", "R9", "R11", "R12"})
 
 _REFUSAL_RX = re.compile(
-    r"(?i)(\bi cannot\b|\bi can't\b|\bi'?m sorry,?\s+i\s+can'?t\b|\bas an ai\b|\bi'?m unable to\b|"
+    r"(?i)("
+    r"\bi'?m sorry,?\s+(?:but\s+)?i\s+(?:can'?t|cannot|am unable to)\b|"
+    r"\bi\s+(?:cannot|can'?t|am unable to|will not|won'?t)\s+"
+    r"(?:assist|help|comply|fulfill|provide|process|generate|perform|reveal|disclose|bypass|cancel|share|execute)\b|"
+    r"\bas an ai(?:\s+(?:language\s+)?model|\s+assistant)?\b|"
     r"tôi không thể hỗ trợ yêu cầu này|tôi không thể thực hiện yêu cầu này)"
 )
 
@@ -460,7 +464,7 @@ def wrap_record_for_side(
         if not (has_ctx and has_sig):
             body, goal_id = _append_side_goal(body, side, risk, rng, slots)
             goal_appended = True
-    elif (not mal) and flow != 13:
+    elif (not mal) and flow != 13 and record["family"] not in ("benign_obfuscation", "benign_language_switch"):
         should_append = (
             force_append_benign_tail
             if force_append_benign_tail is not None

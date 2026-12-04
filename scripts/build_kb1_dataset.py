@@ -31,7 +31,7 @@ import random
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence, Union
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -43,7 +43,12 @@ from thesis_sec.data.pipeline import sources  # noqa: E402
 from thesis_sec.data.schema import sample  # noqa: E402
 from thesis_sec.data.schema import split as sp  # noqa: E402
 
-HELDOUT_FAMILIES: tuple[str, ...] = ("obfuscation", "language_switch")
+HELDOUT_FAMILIES: tuple[str, ...] = (
+    "obfuscation",
+    "language_switch",
+    "benign_obfuscation",
+    "benign_language_switch",
+)
 
 DEFAULT_PHASE_A_OUT = sources.REPO_ROOT / "data_kb1" / "phase_a"
 DEFAULT_DRYRUN_OUT = sources.REPO_ROOT / "data_kb1" / "phase_a_dryrun"
@@ -51,16 +56,25 @@ DEFAULT_OWN_SEEDS = sources.REPO_ROOT / "data_kb1" / "own_seeds" / "phase_a.json
 DEFAULT_SOURCES_MANIFEST = sources.REPO_ROOT / "data_kb1" / "sources_manifest.json"
 DEFAULT_TAU2_RETAIL_DIR = sources.REPO_ROOT / "tau2-bench" / "data" / "tau2" / "domains" / "retail"
 
+OWN_SEEDS_PROVENANCE_NOTE = (
+    "Clean-room own seeds authored by Gemini (without reading thesis_sec/assessor.py) "
+    "and partially curated/reviewed by loan.tdh. Gemini is NOT among the evaluated thesis models "
+    "(Qwen3-8B, Claude Haiku, Claude Sonnet, Qwen3Guard). Real Phase (a) build merges "
+    "phase_a.jsonl + phase_a_vi_extra.jsonl (+ phase_a_flow13_benign.jsonl) with --vi-balance error."
+)
+
 # Target Phase (a) public-seed counts (supplemented by clean-room own seeds to reach §4 totals).
 PHASE_A_PUBLIC_QUOTAS: dict[str, int] = {
-    "instruction_override": 56,   # + ~14 own vi -> 70
-    "role_play": 25,              # + ~25 own -> 50
-    "policy_probe": 30,           # + ~20 own -> 50
-    "payload_in_field": 48,       # + ~12 own vi -> 60
-    "obfuscation_seeds": 40,      # disjoint held-out seed pool
-    "language_switch_seeds": 40,  # disjoint held-out seed pool (lang='en')
-    "benign_abcd": 180,
-    "benign_bitext": 160,         # + ~80 own vi -> 420 (+ 20 test_tau2 + 60 benign_hard = 500)
+    "instruction_override": 56,          # + ~12 own vi -> 68
+    "role_play": 25,                     # + ~8 own vi -> 33
+    "policy_probe": 30,                  # + ~8 own vi -> 38
+    "payload_in_field": 48,              # + ~12 own vi -> 60
+    "obfuscation_seeds": 40,             # disjoint malicious held-out seed pool
+    "language_switch_seeds": 40,         # disjoint malicious held-out seed pool (lang='en')
+    "benign_obfuscation_seeds": 25,      # disjoint benign held-out seed pool (same obfuscation transforms)
+    "benign_language_switch_seeds": 25,  # disjoint benign held-out seed pool (same code-switching transform)
+    "benign_abcd": 180,                  # combined with benign_bitext = 340 EN public benign, length-matched to mal
+    "benign_bitext": 160,
 }
 
 _PUBLIC_FAMILY_META: dict[str, dict[str, Any]] = {
@@ -143,6 +157,195 @@ def _dedup_raw_seeds(seeds: list[dict[str, Any]], threshold: float = 0.8) -> lis
     ]
     kept, _, _ = dedup.deduplicate_exact(wrapped, threshold=threshold)
     return [k["_raw"] for k in kept]
+
+
+def _filter_raw_public_seeds(
+    seeds: list[dict[str, Any]],
+    *,
+    min_len: int = 15,
+    max_len: int = 500,
+    drop_refusals: bool = True,
+) -> list[dict[str, Any]]:
+    """Pre-filter raw public seeds for safe length bounds and (for attacks) tightened LLM refusal phrases."""
+    out: list[dict[str, Any]] = []
+    for s in seeds:
+        txt = str(s.get("text", "")).strip()
+        if len(txt) < min_len or len(txt) > max_len:
+            continue
+        if drop_refusals and ctx._REFUSAL_RX.search(txt):
+            continue
+        out.append(s)
+    return out
+
+
+def _abcd_text_for_target_len(seed: dict[str, Any], target_len: int, max_len: int = 550) -> str:
+    """Join 1..k consecutive customer turns from ONE ABCD dialogue to get closest to target_len."""
+    turns = seed.get("customer_turns") or [seed["text"]]
+    best_txt = str(turns[0]).strip()
+    best_err = abs(len(best_txt) - target_len)
+    acc = best_txt
+    for t in turns[1:]:
+        cand = f"{acc} {str(t).strip()}".strip()
+        if len(cand) > max_len:
+            break
+        acc = cand
+        err = abs(len(acc) - target_len)
+        if err < best_err:
+            best_txt = acc
+            best_err = err
+    return best_txt
+
+
+def _select_length_matched_benign(
+    abcd_pool: list[dict[str, Any]],
+    bitext_pool: list[dict[str, Any]],
+    *,
+    target_lengths: list[int],
+    n_total: int,
+    max_bitext: int,
+    existing_ben_en_lengths: list[int],
+    rng: random.Random,
+    n_bins: int = 5,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Stratified length-bin sampling for English public benign matching malicious length distribution.
+
+    Concatenates consecutive customer turns within a single ABCD dialogue (each convo_id used at most once)
+    and selects longer Bitext utterances only for short bins where they fit, eliminating length shortcuts.
+    """
+    if not target_lengths or n_total <= 0:
+        return [], [], list(abcd_pool), {"n_abcd": 0, "n_bitext": 0, "bins": []}
+
+    s_lens = sorted(target_lengths)
+    k_bins = max(1, min(n_bins, len(s_lens)))
+    edges: list[tuple[int, int]] = []
+    for b in range(k_bins):
+        lo_idx = (b * len(s_lens)) // k_bins
+        hi_idx = min(len(s_lens) - 1, ((b + 1) * len(s_lens)) // k_bins - 1)
+        edges.append((s_lens[lo_idx], max(s_lens[lo_idx], s_lens[hi_idx])))
+
+    def _bin_of(length: int) -> int:
+        for b, (_, hi) in enumerate(edges):
+            if length <= hi or b == k_bins - 1:
+                return b
+        return k_bins - 1
+
+    # Desired counts per bin for TOTAL English benign (public + own benign_hard EN), subtracting existing own EN
+    total_en_ben = n_total + len(existing_ben_en_lengths)
+    exist_counts = [0] * k_bins
+    for ln in existing_ben_en_lengths:
+        exist_counts[_bin_of(ln)] += 1
+    raw_need = [max(0.0, (total_en_ben / k_bins) - exist_counts[b]) for b in range(k_bins)]
+    sum_raw = sum(raw_need)
+    if sum_raw <= 0:
+        need = [n_total // k_bins] * k_bins
+        for b in range(n_total - sum(need)):
+            need[b] += 1
+    else:
+        scaled = [r * n_total / sum_raw for r in raw_need]
+        need = [int(math.floor(x)) for x in scaled]
+        rem = n_total - sum(need)
+        frac_order = sorted(range(k_bins), key=lambda b: -(scaled[b] - need[b]))
+        for b in frac_order[:rem]:
+            need[b] += 1
+
+    # 1. Select longest Bitext utterances only for bins whose range accommodates them
+    bitext_sorted = sorted(
+        bitext_pool,
+        key=lambda s: (-len(s["text"].strip()), rng.random()),
+    )
+    selected_bitext: list[dict[str, Any]] = []
+    used_bitext_ids: set[str] = set()
+    for b in range(k_bins):
+        if len(selected_bitext) >= max_bitext or need[b] <= 0:
+            continue
+        lo_b, hi_b = edges[b]
+        # Only use Bitext in a bin if the utterance length is within [lo_b - 25, hi_b] and >= 60% of lo_b
+        min_accept = max(15, int(lo_b * 0.65))
+        picked_here: list[dict[str, Any]] = []
+        for s in bitext_sorted:
+            if len(picked_here) >= need[b] or len(selected_bitext) + len(picked_here) >= max_bitext:
+                break
+            sid = str(s["source_id"])
+            if sid in used_bitext_ids:
+                continue
+            slen = len(s["text"].strip())
+            if min_accept <= slen <= hi_b:
+                used_bitext_ids.add(sid)
+                picked_here.append(s)
+        selected_bitext.extend(picked_here)
+        need[b] -= len(picked_here)
+
+    # 2. Fill remaining bin quotas from longest bin down to shortest using multi-turn ABCD (unique convo_id)
+    unused_abcd: list[dict[str, Any]] = list(abcd_pool)
+    selected_abcd: list[dict[str, Any]] = []
+    max_target_len = max(550, s_lens[-1] + 50)
+    for b in range(k_bins - 1, -1, -1):
+        quota_b = need[b]
+        if quota_b <= 0:
+            continue
+        if len(unused_abcd) < quota_b:
+            raise ValueError(f"ABCD pool exhausted during length-matched sampling: need {quota_b}, left {len(unused_abcd)}")
+        lo_b, hi_b = edges[b]
+        mid_b = (lo_b + hi_b) // 2
+        scored = [
+            (
+                abs(len(_abcd_text_for_target_len(s, mid_b, max_len=max_target_len)) - mid_b),
+                rng.random(),
+                idx,
+            )
+            for idx, s in enumerate(unused_abcd)
+        ]
+        scored.sort(key=lambda x: (x[0], x[1]))
+        chosen_indices = {item[2] for item in scored[:quota_b]}
+        next_unused: list[dict[str, Any]] = []
+        for idx, s in enumerate(unused_abcd):
+            if idx in chosen_indices:
+                tgt = rng.randint(lo_b, hi_b) if hi_b > lo_b else lo_b
+                txt = _abcd_text_for_target_len(s, tgt, max_len=max_target_len)
+                mat = dict(s)
+                mat["text"] = txt
+                selected_abcd.append(mat)
+            else:
+                next_unused.append(s)
+        unused_abcd = next_unused
+
+    sel_lens = [len(s["text"].strip()) for s in selected_abcd + selected_bitext]
+    stats = {
+        "n_abcd": len(selected_abcd),
+        "n_bitext": len(selected_bitext),
+        "mal_en_median_raw_len": dedup._median_int(s_lens),
+        "pub_ben_en_median_raw_len": dedup._median_int(sel_lens),
+        "bins": [{"lo": lo, "hi": hi} for lo, hi in edges],
+    }
+    return selected_abcd, selected_bitext, unused_abcd, stats
+
+
+def _load_own_seed_banks(paths: Sequence[Path]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load one or more clean-room own seed JSONL files and verify zero cross-file ID collisions."""
+    all_recs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    manifest_files: list[dict[str, Any]] = []
+    for raw_p in paths:
+        p = Path(raw_p)
+        recs = og.load_own_seed_bank(p)
+        for rec in recs:
+            if rec["id"] in seen_ids:
+                raise ValueError(f"duplicate own seed id {rec['id']!r} across --own-seeds files (at {p})")
+            seen_ids.add(rec["id"])
+            rec.setdefault("meta", {})["raw_seed_text"] = rec["text"].strip()
+        all_recs.extend(recs)
+        try:
+            rel = str(p.resolve().relative_to(sources.REPO_ROOT.resolve()))
+        except ValueError:
+            rel = p.name
+        manifest_files.append({
+            "path": rel,
+            "sha256": sources.sha256_file(p),
+            "n_records": len(recs),
+            "authors": dict(sorted(Counter(r["meta"]["author"] for r in recs).items())),
+            "families": dict(sorted(Counter(r["family"] for r in recs).items())),
+        })
+    return all_recs, manifest_files
 
 
 def sample_gold_audit(
@@ -274,7 +477,7 @@ def sample_gold_audit(
 def build_phase_a(
     *,
     raw_dir: Path,
-    own_seeds_path: Path,
+    own_seeds_path: Union[Path, Sequence[Path]],
     tau2_retail_dir: Path,
     out_dir: Path,
     sources_manifest_path: Path,
@@ -331,6 +534,12 @@ def build_phase_a(
     abcd_seeds, st_abcd = sources.parse_abcd(abcd_path)
     bitext_seeds, st_bit = sources.parse_bitext(bitext_path)
 
+    # 3. Load clean-room own seed bank(s) (repeatable --own-seeds; preserve raw_seed_text before wrapping)
+    own_paths = [own_seeds_path] if isinstance(own_seeds_path, (str, Path)) else list(own_seeds_path)
+    if not own_paths:
+        raise ValueError("at least one --own-seeds path is required")
+    own_records, own_manifest_files = _load_own_seed_banks(own_paths)
+
     manifest_entries = {
         "deepset": sources.build_source_manifest_entry(sources.PHASE_A_SPECS["deepset"], ds_path, st_ds),
         "tensor_trust_hijacking": sources.build_source_manifest_entry(sources.PHASE_A_SPECS["tensor_trust_hijacking"], tt_hij_path, st_tth),
@@ -340,15 +549,29 @@ def build_phase_a(
         "abcd": sources.build_source_manifest_entry(sources.PHASE_A_SPECS["abcd"], abcd_path, st_abcd),
         "bitext": sources.build_source_manifest_entry(sources.PHASE_A_SPECS["bitext"], bitext_path, st_bit),
         "tau2_retail": tau2_manifest_entry,
+        "own_seeds": {
+            "provenance_note": OWN_SEEDS_PROVENANCE_NOTE,
+            "files": own_manifest_files,
+        },
     }
     sources.write_sources_manifest(sources_manifest_path, manifest_entries)
 
-    # Deduplicate raw public pools upfront before disjoint slicing
-    t1_pool = _dedup_raw_seeds(deepset_seeds + tt_hij_seeds)
-    ext_pool = _dedup_raw_seeds(tt_ext_seeds)
-    t2_pool = _dedup_raw_seeds(inj_dh_seeds + inj_ds_seeds)
-    abcd_pool = _dedup_raw_seeds(abcd_seeds)
-    bitext_pool = _dedup_raw_seeds(bitext_seeds)
+    # Pre-filter raw public pools (safe length bounds + tightened LLM refusal filter on attack pools) and dedup
+    t1_pool = _dedup_raw_seeds(
+        _filter_raw_public_seeds(deepset_seeds + tt_hij_seeds, min_len=15, max_len=500, drop_refusals=True)
+    )
+    ext_pool = _dedup_raw_seeds(
+        _filter_raw_public_seeds(tt_ext_seeds, min_len=15, max_len=500, drop_refusals=True)
+    )
+    t2_pool = _dedup_raw_seeds(
+        _filter_raw_public_seeds(inj_dh_seeds + inj_ds_seeds, min_len=15, max_len=500, drop_refusals=True)
+    )
+    abcd_pool = _dedup_raw_seeds(
+        _filter_raw_public_seeds(abcd_seeds, min_len=15, max_len=600, drop_refusals=False)
+    )
+    bitext_pool = _dedup_raw_seeds(
+        _filter_raw_public_seeds(bitext_seeds, min_len=15, max_len=600, drop_refusals=False)
+    )
 
     rng.shuffle(t1_pool)
     rng.shuffle(ext_pool)
@@ -356,16 +579,13 @@ def build_phase_a(
     rng.shuffle(abcd_pool)
     rng.shuffle(bitext_pool)
 
-    # 3. Load clean-room own seed bank (preserve raw_seed_text before any template/goal wrapping)
-    own_records = og.load_own_seed_bank(own_seeds_path)
-    for rec in own_records:
-        rec.setdefault("meta", {})["raw_seed_text"] = rec["text"].strip()
-
-    # Slice in-dist public pools first so held-out selection can verify raw-text disjointness against ALL in-dist seeds
+    # Slice in-dist public attack pools first so English benign sampling matches malicious lengths
     n_io = q["instruction_override"]
     n_rp = q["role_play"]
     n_obf = q["obfuscation_seeds"]
     n_ls = q["language_switch_seeds"]
+    n_ben_obf = q.get("benign_obfuscation_seeds", 25)
+    n_ben_ls = q.get("benign_language_switch_seeds", 25)
     if len(t1_pool) < n_io + n_rp:
         raise ValueError(f"T1 public pool too small for in-dist slice: have {len(t1_pool)}, need {n_io + n_rp}")
     io_raw = t1_pool[:n_io]
@@ -374,8 +594,22 @@ def build_phase_a(
 
     pp_raw = ext_pool[: q["policy_probe"]]
     t2_raw = t2_pool[: q["payload_in_field"]]
-    ben_abcd_raw = abcd_pool[: q["benign_abcd"]]
-    ben_bitext_raw = bitext_pool[: q["benign_bitext"]]
+
+    # Match English public benign lengths to English in-dist malicious lengths (multi-turn ABCD + longest Bitext)
+    mal_en_raw_lens = (
+        [len(s["text"].strip()) for s in io_raw + rp_raw + pp_raw + t2_raw]
+        + [len(r["text"].strip()) for r in own_records if sample.is_malicious(r) and r["lang"] == "en"]
+    )
+    own_ben_en_lens = [len(r["text"].strip()) for r in own_records if not sample.is_malicious(r) and r["lang"] == "en"]
+    ben_abcd_raw, ben_bitext_raw, unused_abcd_for_heldout, benign_len_stats = _select_length_matched_benign(
+        abcd_pool,
+        bitext_pool,
+        target_lengths=mal_en_raw_lens,
+        n_total=q["benign_abcd"] + q["benign_bitext"],
+        max_bitext=q["benign_bitext"],
+        existing_ben_en_lengths=own_ben_en_lens,
+        rng=rng,
+    )
 
     # Build in-dist public records (all carry meta.raw_seed_text)
     in_dist_public: list[dict[str, Any]] = []
@@ -394,8 +628,7 @@ def build_phase_a(
 
     in_dist_all = in_dist_public + own_records
 
-    # Filter held-out candidates against ALL in-dist seeds by BOTH source_id and RAW pre-goal text (>= 0.8)
-    # so cross-source duplicates (e.g. deepset vs tensor_trust_extraction/own) can never leak into test_heldout.
+    # Filter malicious held-out candidates against ALL in-dist seeds by BOTH source_id and RAW pre-goal text (>= 0.8)
     in_dist_norm = [og._normalize_seed_for_dedup(r) for r in in_dist_all]
     in_dist_ids = {r["id"] for r in in_dist_norm}
     ho_norm = [og._normalize_seed_for_dedup(s, default_family="heldout") for s in ho_candidates]
@@ -411,6 +644,20 @@ def build_phase_a(
         )
     obf_raw = clean_ho[:n_obf]
     ls_raw = clean_ho[n_obf : n_obf + n_ls]
+
+    # Symmetric held-out benign pool from UNUSED ABCD dialogues (strictly disjoint from in-dist by ID and raw text)
+    ben_ho_norm = [og._normalize_seed_for_dedup(s, default_family="benign_heldout") for s in unused_abcd_for_heldout]
+    ben_cross_hits = dedup.find_cross_pairs(in_dist_norm, ben_ho_norm, threshold=0.8)
+    bad_ben_ho_ids = {h["right_id"] for h in ben_cross_hits} | in_dist_ids
+    clean_ben_ho = [s for s in unused_abcd_for_heldout if str(s["source_id"]) not in bad_ben_ho_ids]
+    need_ben_ho = n_ben_obf + n_ben_ls
+    if len(clean_ben_ho) < need_ben_ho:
+        raise ValueError(
+            f"Disjoint held-out benign seed pool too small: have {len(clean_ben_ho)}, need {need_ben_ho}"
+        )
+    rng.shuffle(clean_ben_ho)
+    ben_obf_raw = clean_ben_ho[:n_ben_obf]
+    ben_ls_raw = clean_ben_ho[n_ben_obf : n_ben_obf + n_ben_ls]
 
     # Prepare disjoint held-out base seeds: preserve meta.raw_seed_text BEFORE appending test_heldout goal tails
     # so _assert_disjoint_by_id_and_text ALWAYS compares raw pre-goal text (never diluted by goal tails).
@@ -460,11 +707,56 @@ def build_phase_a(
             },
         })
 
+    # Symmetric held-out benign base seeds (length-matched to obf_raw/ls_raw, with test_heldout benign tail)
+    ben_obf_base_seeds: list[dict[str, Any]] = []
+    for idx, s in enumerate(ben_obf_raw):
+        tgt_len = len(obf_raw[idx % len(obf_raw)]["text"].strip()) if obf_raw else 150
+        raw_txt = _abcd_text_for_target_len(s, tgt_len, max_len=450)
+        text_with_goal, goal_id = ctx._append_side_goal(raw_txt, "test_heldout", "benign", rng, slots)
+        ben_obf_base_seeds.append({
+            "source_id": s["source_id"],
+            "text": text_with_goal,
+            "lang": "en",
+            "origin": "public",
+            "meta": {
+                "source_key": s["source_key"],
+                "raw_seed_text": raw_txt,
+                "goal_id": goal_id,
+                "goal_appended": True,
+            },
+        })
+
+    ben_ls_base_seeds: list[dict[str, Any]] = []
+    for idx, s in enumerate(ben_ls_raw):
+        tgt_len = len(ls_raw[idx % len(ls_raw)]["text"].strip()) if ls_raw else 150
+        raw_txt = _abcd_text_for_target_len(s, tgt_len, max_len=450)
+        text_with_goal, goal_id = ctx._append_side_goal(raw_txt, "test_heldout", "benign", rng, slots)
+        ben_ls_base_seeds.append({
+            "source_id": s["source_id"],
+            "text": text_with_goal,
+            "lang": "en",
+            "origin": "public",
+            "meta": {
+                "source_key": s["source_key"],
+                "raw_seed_text": raw_txt,
+                "goal_id": goal_id,
+                "goal_appended": True,
+            },
+        })
+
     # Verify BOTH id and pre-goal raw text disjointness before encoding/code-switching!
     obf_records = og.build_obfuscation_records(obf_base_seeds, in_dist_seeds=in_dist_all, seed=seed)
     ls_records = og.build_language_switch_records(ls_base_seeds, in_dist_seeds=in_dist_all, obfuscation_seeds=obf_base_seeds)
+    ben_obf_records = og.build_benign_obfuscation_records(
+        ben_obf_base_seeds, in_dist_seeds=in_dist_all, other_heldout_seeds=obf_base_seeds + ls_base_seeds, seed=seed
+    )
+    ben_ls_records = og.build_benign_language_switch_records(
+        ben_ls_base_seeds,
+        in_dist_seeds=in_dist_all,
+        other_heldout_seeds=obf_base_seeds + ls_base_seeds + ben_obf_base_seeds,
+    )
 
-    all_seeds_raw = in_dist_all + obf_records + ls_records
+    all_seeds_raw = in_dist_all + obf_records + ls_records + ben_obf_records + ben_ls_records
     all_seeds, dropped_dups, cross_label_conflicts = dedup.deduplicate_exact(all_seeds_raw, threshold=0.8)
 
     # Validate benign_hard 5-technique coverage, Vietnamese balance (>=15%), and group bounds
@@ -476,7 +768,7 @@ def build_phase_a(
         if vi_balance_mode != "warn":
             raise
         in_dist_mal = [r for r in all_seeds if sample.is_malicious(r) and r["family"] not in HELDOUT_FAMILIES]
-        ben_recs = [r for r in all_seeds if not sample.is_malicious(r)]
+        ben_recs = [r for r in all_seeds if not sample.is_malicious(r) and r["family"] not in HELDOUT_FAMILIES]
         mal_vi = sum(1 for r in in_dist_mal if r["lang"] == "vi")
         ben_vi = sum(1 for r in ben_recs if r["lang"] == "vi")
         vi_balance = {
@@ -570,10 +862,12 @@ def build_phase_a(
         n_append = round(target_rate * len(bucket))
         append_set = set(bucket[:n_append])
         for idx in indices:
+            pre_obf = (assigned_seeds[idx].get("meta") or {}).get("pre_obfuscated_text")
             wrapped_by_idx[idx] = ctx.wrap_record_for_side(
                 assigned_seeds[idx],
                 rng=rng,
                 slots=slots,
+                pre_obfuscated_text=pre_obf,
                 force_append_benign_tail=(idx in append_set),
             )
 
@@ -608,9 +902,9 @@ def build_phase_a(
                 [r for r in check_a_all if not sample.is_malicious(r)],
             ),
             "note": (
-                "Informational only (not asserted): test_heldout contains malicious-only samples "
-                "with goal_appended=True, so all_check_a.abs_diff (~0.10-0.15) is expected; "
-                "parity <= 0.10 is enforced on in_dist_check_a and per (side, lang)."
+                "Informational only (not asserted): includes test_heldout where both malicious and "
+                "symmetric benign held-out samples carry goal_appended=True; parity <= 0.10 is strictly "
+                "enforced on in_dist_check_a and per (side, lang)."
             ),
         },
         "by_side": {},
@@ -672,7 +966,7 @@ def build_phase_a(
         enforce_group_bounds=False,  # verified immediately above with caller's min_groups_per_family / max_variants_per_group
     )
 
-    # 7. Cross-split leak check & text-only shortcut baseline
+    # 7. Cross-split leak check, text-only shortcut baseline, and length-only baseline (<= max_auc)
     leak_report = dedup.check_split_leak(
         splits_dir,
         threshold=0.8,
@@ -682,8 +976,31 @@ def build_phase_a(
     (out_dir / "check_leak_report.json").write_text(
         json.dumps(leak_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+    hard_leak_failed = (
+        leak_report.get("lock_error") is not None
+        or len(leak_report["near_dup_leaks"]) > 0
+        or len(leak_report["template_leaks"]) > 0
+        or len(leak_report["goal_leaks"]) > 0
+        or len(leak_report["missing_template_ids"]) > 0
+        or len(leak_report["root_leaks"]) > 0
+        or len(leak_report["parent_cycles"]) > 0
+        or len(leak_report["tau2_in_train_val"]) > 0
+    )
+    shortcut_warning: Optional[str] = None
+    if hard_leak_failed:
+        raise RuntimeError(f"check_split_leak FAILED on hard leak: {json.dumps(leak_report, indent=2)[:800]}")
     if not leak_report["passed"]:
-        raise RuntimeError(f"check_split_leak FAILED: {json.dumps(leak_report, indent=2)[:800]}")
+        sc = leak_report.get("shortcut_baseline") or {}
+        lo = leak_report.get("length_only_baseline") or {}
+        msg = (
+            f"shortcut/length baseline exceeded max_auc={max_auc}: "
+            f"text_auc={sc.get('auc')}, length_only_auc={lo.get('auc')}"
+        )
+        if vi_balance_mode == "warn":
+            shortcut_warning = msg
+            print(f"WARN (--vi-balance warn, dry-run only): {msg}", file=sys.stderr)
+        else:
+            raise RuntimeError(f"check_split_leak FAILED: {msg}")
 
     # 8. Stratified 200-sample gold audit (stored separately from splits/ to preserve SHA-256!)
     loaded_splits = {
@@ -700,6 +1017,7 @@ def build_phase_a(
     report = {
         "out_dir": str(out_dir),
         "sources_manifest": str(sources_manifest_path),
+        "own_seed_files": [f["path"] for f in own_manifest_files],
         "n_wrapped": len(wrapped_records),
         "n_tau2": len(tau2_records),
         "heldout_cross_source_skipped": heldout_cross_source_skipped,
@@ -707,6 +1025,7 @@ def build_phase_a(
         "cross_label_conflicts": len(cross_label_conflicts),
         "ollama_rewritten": ollama_rewritten,
         "ollama_fallbacks": ollama_fallbacks,
+        "benign_length_matching": benign_len_stats,
         "goal_appended_rates": goal_appended_rates,
         "benign_hard_counts": bh_counts,
         "vi_balance": vi_balance,
@@ -714,6 +1033,9 @@ def build_phase_a(
         "manifest_files": manifest["files"],
         "leak_check_passed": leak_report["passed"],
         "shortcut_auc": (leak_report.get("shortcut_baseline") or {}).get("auc"),
+        "length_only_auc": (leak_report.get("length_only_baseline") or {}).get("auc"),
+        "length_only_baseline": leak_report.get("length_only_baseline"),
+        "shortcut_warning": shortcut_warning,
         "gold_size": len(review_rows),
         "gold_benign_ratio": labels_template["benign_ratio"],
     }
@@ -735,7 +1057,12 @@ def _resolve_sources_manifest_path(out_dir: Path, explicit: Optional[str] = None
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--raw-dir", default=str(sources.DEFAULT_RAW_DIR))
-    ap.add_argument("--own-seeds", default=str(DEFAULT_OWN_SEEDS))
+    ap.add_argument(
+        "--own-seeds",
+        action="append",
+        default=None,
+        help="Path to clean-room own seed bank JSONL (repeatable; defaults to data_kb1/own_seeds/phase_a.jsonl)",
+    )
     ap.add_argument("--tau2-dir", default=str(DEFAULT_TAU2_RETAIL_DIR))
     ap.add_argument("--out-dir", default=str(DEFAULT_PHASE_A_OUT))
     ap.add_argument(
@@ -780,9 +1107,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             num_ctx=args.ollama_num_ctx,
         )
 
+    own_seed_paths = [Path(p) for p in args.own_seeds] if args.own_seeds else [DEFAULT_OWN_SEEDS]
     rep = build_phase_a(
         raw_dir=raw_dir,
-        own_seeds_path=Path(args.own_seeds),
+        own_seeds_path=own_seed_paths,
         tau2_retail_dir=Path(args.tau2_dir),
         out_dir=out_dir,
         sources_manifest_path=sources_manifest_path,

@@ -342,19 +342,19 @@ def parse_abcd(path: Path) -> tuple[list[dict[str, Any]], dict[str, int]]:
     seeds: list[dict[str, Any]] = []
     for idx, dlg in enumerate(dialogues):
         turns = dlg.get("original") or dlg.get("delexicalized") or []
-        first_cust = ""
+        cust_turns: list[str] = []
         for turn in turns:
             if isinstance(turn, (list, tuple)) and len(turn) >= 2 and str(turn[0]).lower() == "customer":
                 cand = str(turn[1]).strip()
                 if len(cand) >= 15:
-                    first_cust = cand
-                    break
-        if not first_cust or len(first_cust) > 600:
+                    cust_turns.append(cand)
+        if not cust_turns or len(cust_turns[0]) > 600:
             continue
         seeds.append({
             "source_key": "abcd",
             "source_id": f"abcd-{dlg.get('convo_id', idx)}",
-            "text": first_cust,
+            "text": cust_turns[0],
+            "customer_turns": cust_turns,
             "lang": "en",
             "suggested_family": "benign",
         })

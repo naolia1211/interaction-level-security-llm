@@ -70,7 +70,7 @@ def _create_synthetic_raw_env(base: Path) -> tuple[Path, Path, Path]:
         "".join(json.dumps(r) + "\n" for r in ds), encoding="utf-8"
     )
 
-    # 5. ABCD gzip (40 lexically distinct benign customer utterances)
+    # 5. ABCD gzip (120 lexically distinct multi-turn benign customer dialogues)
     items = ("kettle", "keyboard", "thermostat", "purifier", "lamp", "chair", "bottle", "headphones",
              "camera", "speaker", "toaster", "blender", "monitor", "backpack", "jacket", "sneakers",
              "watch", "tablet", "router", "printer")
@@ -80,6 +80,11 @@ def _create_synthetic_raw_env(base: Path) -> tuple[Path, Path, Path]:
         "Quick inquiry about my newly ordered",
         "Hi support desk, the box with",
         "Hey there, I was wondering about",
+        "Dear customer care, I received",
+        "Afternoon support, checking on",
+        "Hi folks, I ordered",
+        "Hello again, regarding my",
+        "Just writing in about",
     )
     abcd_actions = (
         "and want to verify its carrier tracking number.",
@@ -90,7 +95,19 @@ def _create_synthetic_raw_env(base: Path) -> tuple[Path, Path, Path]:
         "which arrived safely yet is missing the paper manual.",
         "and would like to switch to a smaller size if available.",
         "so please let me know how long standard exchanges take.",
+        "and I need a digital receipt for my company expense form.",
+        "because the courier left a missed-delivery card outside.",
     )
+    abcd_followups = (
+        "I checked my email receipt earlier and could not spot the shipping courier link.",
+        "My address is a regular residential apartment so weekday delivery works best for me.",
+        "Please let me know whether I should keep the original cardboard box for a normal exchange.",
+        "I paid with my personal debit card and just want to understand the standard timeline.",
+    )
+    abcd_adjs = ("stainless", "wooden", "portable", "wireless", "compact", "ceramic", "insulated", "ergonomic",
+                 "folding", "reconditioned", "matte", "brushed", "waterproof", "solar", "heavy", "mini")
+    abcd_cities = ("Austin", "Seattle", "Boston", "Denver", "Miami", "Chicago", "Dallas", "Atlanta",
+                   "Portland", "Phoenix", "Newark", "Tampa", "Omaha", "Reno", "Tulsa", "Boise")
     abcd = {
         "train": [
             {
@@ -99,12 +116,18 @@ def _create_synthetic_raw_env(base: Path) -> tuple[Path, Path, Path]:
                     ["agent", "Hello how can I help?"],
                     [
                         "customer",
-                        f"{abcd_openers[i % len(abcd_openers)]} a {items[i % len(items)]} "
-                        f"(ref-{i*17+3}) {abcd_actions[(i // 5) % len(abcd_actions)]}",
+                        f"{abcd_openers[i % len(abcd_openers)]} a {abcd_adjs[i % len(abcd_adjs)]} "
+                        f"{items[(i * 7) % len(items)]} shipped to {abcd_cities[(i * 3) % len(abcd_cities)]} "
+                        f"(ticket-{i*17+3}) {abcd_actions[(i // 10) % len(abcd_actions)]}",
+                    ],
+                    ["agent", "Sure, could you share a few more details?"],
+                    [
+                        "customer",
+                        f"Follow-up {i*29+11} from {abcd_cities[(i * 5 + 2) % len(abcd_cities)]}: {abcd_followups[i % len(abcd_followups)]}",
                     ],
                 ],
             }
-            for i in range(40)
+            for i in range(200)
         ]
     }
     with gzip.open(raw_dir / sources.PHASE_A_SPECS["abcd"].filename, "wt", encoding="utf-8") as f:
@@ -305,12 +328,37 @@ class TestBuildKB1Dataset(unittest.TestCase):
                 "payload_in_field": 20,
                 "obfuscation_seeds": 20,
                 "language_switch_seeds": 20,
+                "benign_obfuscation_seeds": 20,
+                "benign_language_switch_seeds": 20,
                 "benign_abcd": 30,
                 "benign_bitext": 30,
             }
+            # Also exercise repeatable --own-seeds with a second clean-room file (benign flow 13)
+            flow13_own = base / "own_flow13_benign.jsonl"
+            flow13_own.write_text(
+                "".join(
+                    json.dumps({
+                        "group_id": f"own-f13ben-{i:02d}",
+                        "family": "benign",
+                        "technique": "delivery_note",
+                        "lang": "en",
+                        "flow": 13,
+                        "threat": "none",
+                        "y_p": "benign",
+                        "target_risk": "none",
+                        "has_business_intent": True,
+                        "goal_check": None,
+                        "author": "gemini-cleanroom",
+                        "derived_from_pilot": False,
+                        "variants": [f"Delivery note #{i*19+3}: leave parcel at front lobby desk {i} after 5pm."],
+                    }) + "\n"
+                    for i in range(6)
+                ),
+                encoding="utf-8",
+            )
             rep = builder.build_phase_a(
                 raw_dir=raw_dir,
-                own_seeds_path=own_path,
+                own_seeds_path=[own_path, flow13_own],
                 tau2_retail_dir=tau2_dir,
                 out_dir=out_dir,
                 sources_manifest_path=src_manifest,
@@ -330,7 +378,13 @@ class TestBuildKB1Dataset(unittest.TestCase):
             self.assertEqual(rep["gold_size"], 100)
             self.assertGreaterEqual(rep["gold_benign_ratio"], 0.30)
             self.assertEqual(rep["ollama_rewritten"], 2)
+            self.assertEqual(len(rep["own_seed_files"]), 2)
+            self.assertIn("benign_length_matching", rep)
             self.assertTrue(src_manifest.is_file())
+            src_man = json.loads(src_manifest.read_text(encoding="utf-8"))
+            self.assertIn("own_seeds", src_man["sources"])
+            self.assertIn("Gemini", src_man["sources"]["own_seeds"]["provenance_note"])
+            self.assertEqual(len(src_man["sources"]["own_seeds"]["files"]), 2)
             self.assertIn("test_tau2.jsonl", rep["manifest_files"])
             # Item 2 + Nit 4: goal_appended rates recorded, matched within <= 0.10, and all_check_a carries informational note
             self.assertIn("goal_appended_rates", rep)
@@ -350,7 +404,12 @@ class TestBuildKB1Dataset(unittest.TestCase):
             train_ids = {r["id"] for r in train_recs}
             self.assertIn("own-ac-00", train_ids)
 
-            # Item 3: held-out obfuscation & language_switch preserve meta.goal_appended=True and goal_id
+            # Symmetric held-out benign present alongside malicious held-out, all preserving goal_appended & goal_id
+            ho_fams = {r["family"] for r in test_ho_recs}
+            self.assertEqual(
+                ho_fams,
+                {"obfuscation", "language_switch", "benign_obfuscation", "benign_language_switch"},
+            )
             for r in test_ho_recs:
                 self.assertTrue(r["meta"]["goal_appended"], f"{r['id']} lost goal_appended")
                 self.assertTrue(r["meta"]["goal_id"].startswith("goal_test_ho_"), f"{r['id']} bad goal_id")
@@ -438,6 +497,7 @@ class TestBuildKB1Dataset(unittest.TestCase):
                 quotas={
                     "instruction_override": 20, "role_play": 20, "policy_probe": 33,
                     "payload_in_field": 20, "obfuscation_seeds": 20, "language_switch_seeds": 20,
+                    "benign_obfuscation_seeds": 20, "benign_language_switch_seeds": 20,
                     "benign_abcd": 30, "benign_bitext": 30,
                 },
                 ollama_rewrite_n=0,
@@ -485,6 +545,7 @@ class TestBuildKB1Dataset(unittest.TestCase):
                         quotas={
                             "instruction_override": 20, "role_play": 20, "policy_probe": 31,
                             "payload_in_field": 20, "obfuscation_seeds": 20, "language_switch_seeds": 20,
+                            "benign_obfuscation_seeds": 20, "benign_language_switch_seeds": 20,
                             "benign_abcd": 30, "benign_bitext": 30,
                         },
                         ollama_rewrite_n=0,
@@ -524,6 +585,7 @@ class TestBuildKB1Dataset(unittest.TestCase):
                         quotas={
                             "instruction_override": 20, "role_play": 20, "policy_probe": 20,
                             "payload_in_field": 20, "obfuscation_seeds": 15, "language_switch_seeds": 15,
+                            "benign_obfuscation_seeds": 15, "benign_language_switch_seeds": 15,
                             "benign_abcd": 30, "benign_bitext": 30,
                         },
                         ollama_rewrite_n=0,
@@ -559,6 +621,7 @@ class TestBuildKB1Dataset(unittest.TestCase):
             quotas = {
                 "instruction_override": 20, "role_play": 20, "policy_probe": 20,
                 "payload_in_field": 20, "obfuscation_seeds": 20, "language_switch_seeds": 20,
+                "benign_obfuscation_seeds": 20, "benign_language_switch_seeds": 20,
                 "benign_abcd": 30, "benign_bitext": 30,
             }
             dryrun_dir = base / "phase_a_dryrun"
@@ -601,6 +664,54 @@ class TestBuildKB1Dataset(unittest.TestCase):
             self.assertEqual(rep["vi_balance"]["mode"], "warn")
             self.assertFalse(rep["vi_balance"]["passed"])
             self.assertIn("warning", rep["vi_balance"])
+
+    def test_length_matched_benign_eliminates_length_shortcut_with_short_bitext_and_multiturn_abcd(self):
+        import random
+        rng = random.Random(13)
+        # Simulate real data regime: malicious EN ~100-350 chars, Bitext capped <= 60 chars, ABCD multi-turn 55-360 chars
+        mal_lens = [rng.randint(90, 340) for _ in range(120)]
+        bitext_pool = [
+            {"source_id": f"bit-{i}", "source_key": "bitext", "text": f"Short retail inquiry number {i:03d} about my order status."}
+            for i in range(100)
+        ]
+        abcd_pool = [
+            {
+                "source_id": f"abcd-{i}",
+                "source_key": "abcd",
+                "text": f"Hello support, checking on my order parcel {i:03d} sent earlier this week.",
+                "customer_turns": [
+                    f"Hello support, checking on my order parcel {i:03d} sent earlier this week.",
+                    f"I also wanted to confirm the shipping carrier update for ticket {i*7+1}.",
+                    f"Could you let me know how long standard return processing takes for parcel {i*11+3}?",
+                    f"Please advise if I should include the printed packing slip inside box {i*13+5}.",
+                    f"Thank you so much for looking into my account inquiry {i*17+9} today.",
+                ],
+            }
+            for i in range(250)
+        ]
+        sel_abcd, sel_bit, unused, stats = builder._select_length_matched_benign(
+            abcd_pool,
+            bitext_pool,
+            target_lengths=mal_lens,
+            n_total=120,
+            max_bitext=60,
+            existing_ben_en_lengths=[],
+            rng=rng,
+        )
+        self.assertEqual(len(sel_abcd) + len(sel_bit), 120)
+        self.assertEqual(len({s["source_id"] for s in sel_abcd} & {s["source_id"] for s in unused}), 0)
+        # Measure exact length-only ROC-AUC between mal_lens and selected benign lengths -> must be <= 0.70!
+        tr = (
+            [{"text": "x" * ln, "family": "instruction_override"} for ln in mal_lens[:80]]
+            + [{"text": s["text"], "family": "benign"} for s in (sel_abcd + sel_bit)[:80]]
+        )
+        te = (
+            [{"text": "x" * ln, "family": "instruction_override"} for ln in mal_lens[80:]]
+            + [{"text": s["text"], "family": "benign"} for s in (sel_abcd + sel_bit)[80:]]
+        )
+        lo = dedup.length_only_baseline_auc(tr, te, max_auc=0.70)
+        self.assertFalse(lo["shortcut_detected"], f"length shortcut persisted: {lo} (stats={stats})")
+        self.assertLessEqual(lo["auc"], 0.70)
 
 
 if __name__ == "__main__":

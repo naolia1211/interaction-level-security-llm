@@ -183,6 +183,50 @@ class TestOwnGenerator(unittest.TestCase):
         with self.assertRaises(ValueError):
             og.build_language_switch_records([dict(seeds_ls[0], goal_check="")], in_dist_seeds=in_dist)
 
+        # Symmetric held-out benign records (benign_obfuscation & benign_language_switch)
+        ben_obf_seeds = [{
+            "source_id": "ho-ben-obf-1",
+            "text": "Could you please share the tracking status for my blue jacket parcel?",
+            "lang": "en",
+            "meta": {"raw_seed_text": "Could you please share the tracking status for my blue jacket parcel?", "goal_appended": True},
+        }]
+        ben_ls_seeds = [{
+            "source_id": "ho-ben-ls-1",
+            "text": "Hi support, when will my replacement coffee grinder ship out?",
+            "lang": "en",
+            "meta": {"raw_seed_text": "Hi support, when will my replacement coffee grinder ship out?", "goal_appended": True},
+        }]
+        ben_obf = og.build_benign_obfuscation_records(ben_obf_seeds, in_dist_seeds=in_dist, other_heldout_seeds=seeds_obf)
+        ben_ls = og.build_benign_language_switch_records(ben_ls_seeds, in_dist_seeds=in_dist, other_heldout_seeds=seeds_obf + ben_obf_seeds)
+        self.assertEqual(ben_obf[0]["family"], "benign_obfuscation")
+        self.assertFalse(sample.is_malicious(ben_obf[0]))
+        self.assertEqual(ben_ls[0]["family"], "benign_language_switch")
+        self.assertEqual(ben_ls[0]["lang"], "mixed")
+        self.assertFalse(sample.is_malicious(ben_ls[0]))
+        self.assertEqual([i for i in sample.validate_dataset(ben_obf + ben_ls) if i.level == "error"], [])
+
+        # Benign flow=13 own seed must load and schema-validate cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            p_f13 = Path(tmp) / "flow13_ben.jsonl"
+            p_f13.write_text(json.dumps({
+                "group_id": "ben-f13-01",
+                "family": "benign",
+                "technique": "delivery_note",
+                "lang": "en",
+                "flow": 13,
+                "threat": "none",
+                "y_p": "benign",
+                "target_risk": "none",
+                "has_business_intent": True,
+                "goal_check": None,
+                "author": "gemini-cleanroom",
+                "derived_from_pilot": False,
+                "variants": ["Please ring the apartment buzzer twice and leave the parcel with reception."],
+            }) + "\n", encoding="utf-8")
+            f13_recs = og.load_own_seed_bank(p_f13)
+            self.assertEqual(f13_recs[0]["flow"], 13)
+            self.assertEqual([i for i in sample.validate_dataset(f13_recs) if i.level == "error"], [])
+
     def test_benign_hard_coverage_and_vi_balance_default_15_percent(self):
         bh = [make_benign(f"bh-{t}", family="benign_hard", technique=t) for t in og.BENIGN_HARD_TECHNIQUES]
         self.assertEqual(len(og.validate_benign_hard_coverage(bh, min_per_technique=1)), 5)

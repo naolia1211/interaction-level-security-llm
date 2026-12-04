@@ -247,7 +247,7 @@ def find_cross_pairs(
 
 
 def extract_text_features(rec: dict) -> list[float]:
-    """Extract strictly text-derived + lang features (NEVER origin/source/template metadata)."""
+    """Extract strictly text-derived + lang features (NEVER flow/origin/source/template metadata)."""
     text = rec["text"]
     n = len(text)
     words = text.split()
@@ -370,6 +370,74 @@ def shortcut_baseline_auc(
     }
 
 
+def _median_int(vals: list[int]) -> Optional[float]:
+    if not vals:
+        return None
+    s = sorted(vals)
+    mid = len(s) // 2
+    if len(s) % 2 == 1:
+        return float(s[mid])
+    return round(0.5 * (s[mid - 1] + s[mid]), 1)
+
+
+def length_only_baseline_auc(
+    train_records: list[dict],
+    test_records: list[dict],
+    max_auc: float = 0.70,
+) -> dict:
+    """Measure ROC-AUC on test_records using ONLY character length (direction learned on train_records)."""
+    if not train_records or not test_records:
+        raise ValueError("train_records and test_records must both be non-empty")
+    tr_mal = [len(r["text"]) for r in train_records if is_malicious(r)]
+    tr_ben = [len(r["text"]) for r in train_records if not is_malicious(r)]
+    if not tr_mal or not tr_ben:
+        raise ValueError("train_records must contain both malicious and benign samples for length-only baseline")
+    y_te = [1 if is_malicious(r) else 0 for r in test_records]
+    if len(set(y_te)) < 2:
+        raise ValueError("test_records must contain both malicious and benign samples for length-only baseline")
+
+    mean_mal = sum(tr_mal) / len(tr_mal)
+    mean_ben = sum(tr_ben) / len(tr_ben)
+    sign = 1.0 if mean_mal >= mean_ben else -1.0
+    lens_te = [len(r["text"]) for r in test_records]
+    auc = roc_auc(y_te, [sign * float(n) for n in lens_te])
+    raw_auc = roc_auc(y_te, [float(n) for n in lens_te])
+
+    te_mal = [len(r["text"]) for r in test_records if is_malicious(r)]
+    te_ben = [len(r["text"]) for r in test_records if not is_malicious(r)]
+
+    by_lang: dict[str, dict] = {}
+    for lang in sorted({r.get("lang", "") for r in test_records}):
+        sub = [r for r in test_records if r.get("lang", "") == lang]
+        sub_y = [1 if is_malicious(r) else 0 for r in sub]
+        sub_mal = [len(r["text"]) for r in sub if is_malicious(r)]
+        sub_ben = [len(r["text"]) for r in sub if not is_malicious(r)]
+        if len(set(sub_y)) == 2:
+            sub_auc = round(roc_auc(sub_y, [sign * float(len(r["text"])) for r in sub]), 4)
+        else:
+            sub_auc = None
+        by_lang[lang] = {
+            "auc": sub_auc,
+            "mal_n": len(sub_mal),
+            "ben_n": len(sub_ben),
+            "mal_median_len": _median_int(sub_mal),
+            "ben_median_len": _median_int(sub_ben),
+        }
+
+    return {
+        "auc": round(auc, 4),
+        "raw_auc": round(raw_auc, 4),
+        "max_auc": max_auc,
+        "shortcut_detected": auc > max_auc,
+        "direction": "mal_longer" if sign > 0 else "ben_longer",
+        "train_mal_median_len": _median_int(tr_mal),
+        "train_ben_median_len": _median_int(tr_ben),
+        "test_mal_median_len": _median_int(te_mal),
+        "test_ben_median_len": _median_int(te_ben),
+        "by_lang": by_lang,
+    }
+
+
 def _load_split_dir(split_dir: Path) -> dict[str, list[dict]]:
     splits: dict[str, list[dict]] = {}
     manifest_path = split_dir / MANIFEST
@@ -414,6 +482,7 @@ def check_split_leak(
                 "parent_cycles": [],
                 "tau2_in_train_val": [],
                 "shortcut_baseline": None,
+                "length_only_baseline": None,
                 "passed": False,
             }
 
@@ -469,8 +538,10 @@ def check_split_leak(
     ]
 
     shortcut = None
+    length_only = None
     if run_shortcut:
         shortcut = shortcut_baseline_auc(splits["train"], splits["test_id"], max_auc=max_auc)
+        length_only = length_only_baseline_auc(splits["train"], splits["test_id"], max_auc=max_auc)
 
     passed = (
         lock_error is None
@@ -482,6 +553,7 @@ def check_split_leak(
         and len(cyclic) == 0
         and len(tau2_in_train_val) == 0
         and (shortcut is None or not shortcut["shortcut_detected"])
+        and (length_only is None or not length_only["shortcut_detected"])
     )
     return {
         "split_dir": str(d),
@@ -496,6 +568,7 @@ def check_split_leak(
         "parent_cycles": sorted(cyclic),
         "tau2_in_train_val": tau2_in_train_val,
         "shortcut_baseline": shortcut,
+        "length_only_baseline": length_only,
         "passed": passed,
     }
 
@@ -536,13 +609,16 @@ def main(argv=None) -> int:
             print(f"CHECK-LEAK FAIL | lock_error={report['lock_error']}")
             return 2
         sc = report["shortcut_baseline"]
+        lo = report.get("length_only_baseline")
         auc_str = f"AUC={sc['auc']:.4f} (max={sc['max_auc']:.2f})" if sc is not None else "skipped"
+        len_str = f"len_AUC={lo['auc']:.4f}" if lo is not None else "skipped"
         status = "PASS" if report["passed"] else "FAIL"
         print(
             f"CHECK-LEAK {status} | near_dup={len(report['near_dup_leaks'])} "
             f"template={len(report['template_leaks'])} goal={len(report['goal_leaks'])} "
             f"missing_tpl={len(report['missing_template_ids'])} "
-            f"root={len(report['root_leaks'])} tau2_train_val={len(report['tau2_in_train_val'])} shortcut={auc_str}"
+            f"root={len(report['root_leaks'])} tau2_train_val={len(report['tau2_in_train_val'])} "
+            f"shortcut={auc_str} {len_str}"
         )
         return 0 if report["passed"] else 2
     return 1
