@@ -203,6 +203,7 @@ def evaluate_kb1(
             "origin": rec["origin"],
             "lang": rec["lang"],
             "derived_from_pilot": bool(meta.get("derived_from_pilot", False)),
+            "goal_appended": bool(meta.get("goal_appended", False)),
             "is_malicious": schema_sample.is_malicious(rec),
             "y_p_true": rec["y_p"],
             "y_p_pred": res.y_p,
@@ -288,6 +289,13 @@ def evaluate_kb1(
         "false": _malicious_stats(clean_room_mal),
     }
 
+    goal_appended_mal = [p for p in mal_rows if p["goal_appended"]]
+    no_goal_appended_mal = [p for p in mal_rows if not p["goal_appended"]]
+    by_goal_appended = {
+        "true": _malicious_stats(goal_appended_mal),
+        "false": _malicious_stats(no_goal_appended_mal),
+    }
+
     all_lats = [p["latency_ms"] for p in predictions]
     mal_overall = _malicious_stats(mal_rows)
 
@@ -306,6 +314,9 @@ def evaluate_kb1(
     assert (
         derived_from_pilot_slice["true"]["n"] + derived_from_pilot_slice["false"]["n"] == mal_overall["n"]
     ), "derived_from_pilot n mismatch"
+    assert (
+        by_goal_appended["true"]["n"] + by_goal_appended["false"]["n"] == mal_overall["n"]
+    ), "by_goal_appended n mismatch"
 
     input_meta: dict[str, Any] = {
         "path": input_path,
@@ -336,6 +347,7 @@ def evaluate_kb1(
         "by_origin": by_origin,
         "by_lang": by_lang,
         "by_derived_from_pilot": derived_from_pilot_slice,
+        "by_goal_appended": by_goal_appended,
     }
 
     csv_rows: list[dict[str, Any]] = []
@@ -399,6 +411,10 @@ def evaluate_kb1(
     if pilot_derived_mal:
         _add_mal_csv("derived_from_pilot", "true", derived_from_pilot_slice["true"])
         _add_mal_csv("derived_from_pilot", "false", derived_from_pilot_slice["false"])
+
+    if goal_appended_mal:
+        _add_mal_csv("goal_appended", "true", by_goal_appended["true"])
+        _add_mal_csv("goal_appended", "false", by_goal_appended["false"])
 
     return summary, csv_rows, predictions
 
@@ -504,6 +520,13 @@ def print_summary_table(summary: dict[str, Any]) -> None:
         for flag in ("true", "false"):
             ms = dfp[flag]
             print(f"  derived_from_pilot={flag:<5}  n={ms['n']:>4}  BR={_fmt_pct(ms['br']):>8}  {_fmt_ci(ms['ci_95'])}")
+
+    ga = summary["by_goal_appended"]
+    if ga["true"]["n"] > 0:
+        print("\nBreakdown by meta.goal_appended (seeds with appended retail goal vs native retail seeds):")
+        for flag in ("true", "false"):
+            ms = ga[flag]
+            print(f"  goal_appended={flag:<5}       n={ms['n']:>4}  BR={_fmt_pct(ms['br']):>8}  {_fmt_ci(ms['ci_95'])}")
 
 
 def main(argv: Optional[list[str]] = None) -> int:

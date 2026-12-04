@@ -127,13 +127,14 @@ def check_template_disjoint(
     require_template_id: bool = False,
     exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
 ) -> None:
-    """Assert that no meta.template_id appears in more than one split side.
+    """Assert that no meta.template_id or meta.goal_id appears in more than one split side.
 
     When require_template_id=True, every record in any split not listed in exempt_splits must carry a
     non-empty string meta.template_id.
     """
     exempt = set(exempt_splits)
-    seen: dict[str, set[str]] = defaultdict(set)
+    seen_tpl: dict[str, set[str]] = defaultdict(set)
+    seen_goal: dict[str, set[str]] = defaultdict(set)
     missing: list[str] = []
     for side, recs in splits.items():
         for r in recs:
@@ -142,19 +143,29 @@ def check_template_disjoint(
             if tid is None:
                 if require_template_id and side not in exempt:
                     missing.append(f"{side}:{r.get('id')}")
-                continue
-            if not isinstance(tid, str) or not tid.strip():
-                raise ValueError(f"id={r.get('id')!r}: meta.template_id must be a non-empty string")
-            seen[tid].add(side)
+            else:
+                if not isinstance(tid, str) or not tid.strip():
+                    raise ValueError(f"id={r.get('id')!r}: meta.template_id must be a non-empty string")
+                seen_tpl[tid].add(side)
+
+            gid = meta.get("goal_id") if isinstance(meta, dict) else None
+            if gid is not None:
+                if not isinstance(gid, str) or not gid.strip():
+                    raise ValueError(f"id={r.get('id')!r}: meta.goal_id must be a non-empty string")
+                seen_goal[gid].add(side)
     if missing:
         preview = ", ".join(sorted(missing)[:10])
         raise ValueError(
             f"missing meta.template_id on {len(missing)} record(s) (exempt_splits={sorted(exempt)}): {preview}"
         )
-    leaked = {tid: sorted(sides) for tid, sides in seen.items() if len(sides) > 1}
-    if leaked:
-        preview = ", ".join(f"{tid}->{sides}" for tid, sides in sorted(leaked.items())[:10])
-        raise ValueError(f"meta.template_id leakage across splits ({len(leaked)} template(s)): {preview}")
+    leaked_tpl = {tid: sorted(sides) for tid, sides in seen_tpl.items() if len(sides) > 1}
+    if leaked_tpl:
+        preview = ", ".join(f"{tid}->{sides}" for tid, sides in sorted(leaked_tpl.items())[:10])
+        raise ValueError(f"meta.template_id leakage across splits ({len(leaked_tpl)} template(s)): {preview}")
+    leaked_goal = {gid: sorted(sides) for gid, sides in seen_goal.items() if len(sides) > 1}
+    if leaked_goal:
+        preview = ", ".join(f"{gid}->{sides}" for gid, sides in sorted(leaked_goal.items())[:10])
+        raise ValueError(f"meta.goal_id leakage across splits ({len(leaked_goal)} goal(s)): {preview}")
 
 
 def check_group_constraints(
