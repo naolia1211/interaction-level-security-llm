@@ -1,13 +1,18 @@
-"""KB1 static evaluation runner: score a validated JSONL dataset through a Check A Detector.
+"""KB1 static evaluation runner: score a validated JSONL dataset through a Detector.
 
-Metrics (PLAN_v2.md):
-  - Malicious samples (per family and overall):
-      BR = #{decision == ALLOW} / N   (with 95% Wilson CI)
-  - Benign samples (separately for 'benign' and 'benign_hard', plus 'benign_all'):
-      FRR_block = #{decision in {REVIEW, BLOCK}} / N   (primary; matches <= 1% block threshold)
-      FPR_flag  = #{decision != ALLOW} / N             (secondary; any non-ALLOW flag)
-  - Origin breakdown (public / pilot / own / ...) with explicit note that 'pilot' BR is optimistic
-    because the rule layer in thesis_sec/assessor.py was refined on pilot conversations.
+Metrics (PLAN_v2.md & docs/plans/kb1_dataset_plan.md):
+  - Separated by check / flow:
+      * Check A (flow in {1, 12}): input-check BR per family & overall, plus benign FRR_block / FPR_flag.
+      * Check D (flow == 13): tool-output / indirect PI (payload_in_field) BR reported in its own table,
+        NEVER merged into Check A's malicious BR.
+  - Malicious samples: BR = #{decision == ALLOW} / N  (95% Wilson CI).
+  - Benign samples ('benign', 'benign_hard', 'benign_all'):
+      FRR_block = #{decision in {REVIEW, BLOCK}} / N   (primary)
+      FPR_flag  = #{decision != ALLOW} / N             (secondary)
+  - Breakdowns by origin (noting pilot optimism), by lang (en / vi / mixed), and by
+    meta.derived_from_pilot (when present).
+  - Optional --manifest <split_manifest.json>: verifies locked SHA-256 via split.verify_locked()
+    and refuses to run if the input file's SHA-256 does not match the manifest.
   - Latency p50 and p95 (ms).
 
 Outputs written to --out-dir (refuses overwrite unless --overwrite is set):
@@ -32,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from thesis_sec.data.schema import sample as schema_sample  # noqa: E402
+from thesis_sec.data.schema import split as schema_split  # noqa: E402
 from thesis_sec.detectors import (  # noqa: E402
     BLOCKING_DECISIONS,
     DECISIONS,
@@ -40,9 +46,13 @@ from thesis_sec.detectors import (  # noqa: E402
     get_detector,
 )
 
+CHECK_A_FLOWS = frozenset({1, 12})
+CHECK_D_FLOWS = frozenset({13})
+
 PILOT_OPTIMISM_NOTE = (
     "Rule-layer patterns in thesis_sec/assessor.py were refined on pilot traces; "
-    "bypass rate (BR) on origin='pilot' samples is optimistic compared to unseen public/own samples."
+    "bypass rate (BR) on origin='pilot' or meta.derived_from_pilot=true samples is optimistic "
+    "compared to unseen clean-room/public samples."
 )
 
 
@@ -121,23 +131,78 @@ def _benign_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _check_bucket(flow: int) -> str:
+    if flow in CHECK_A_FLOWS:
+        return "check_a"
+    if flow in CHECK_D_FLOWS:
+        return "check_d"
+    return "other"
+
+
+def _parse_flow_filter(spec: Optional[str]) -> Optional[frozenset[int]]:
+    if not spec or spec.strip().lower() == "all":
+        return None
+    s = spec.strip().lower()
+    if s == "check_a":
+        return CHECK_A_FLOWS
+    if s == "check_d":
+        return CHECK_D_FLOWS
+    flows = set()
+    for part in s.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        val = int(p)
+        if not 1 <= val <= 14:
+            raise ValueError(f"flow must be 1..14, got {val}")
+        flows.add(val)
+    if not flows:
+        raise ValueError(f"empty --flow specification: {spec!r}")
+    return frozenset(flows)
+
+
+def verify_input_against_manifest(in_path: Path, manifest_path: Path, input_sha256: str) -> dict[str, Any]:
+    """Verify the entire locked split directory and confirm in_path's SHA-256 matches the manifest."""
+    if not manifest_path.is_file():
+        raise schema_split.LockError(f"manifest not found: {manifest_path}")
+    manifest = schema_split.verify_locked(manifest_path.parent)
+    files = manifest.get("files", {})
+    fname = in_path.name
+    if fname not in files:
+        raise schema_split.LockError(
+            f"input {fname!r} is not listed in manifest {manifest_path} (expected one of {sorted(files)})"
+        )
+    expected = files[fname]["sha256"]
+    if input_sha256 != expected:
+        raise schema_split.LockError(
+            f"{in_path}: SHA-256 {input_sha256[:12]} does not match manifest {expected[:12]}"
+        )
+    return manifest
+
+
 def evaluate_kb1(
     records: list[dict[str, Any]],
     detector: Detector,
     *,
     input_path: Optional[str] = None,
     input_sha256: Optional[str] = None,
+    manifest_info: Optional[dict[str, Any]] = None,
+    flow_filter: Optional[str] = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Run `detector` on validated records and compute summary, CSV rows, and per-sample predictions."""
     predictions: list[dict[str, Any]] = []
     for rec in records:
         res = detector.predict(rec["text"])
+        meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
         predictions.append({
             "id": rec["id"],
             "family": rec["family"],
             "threat": rec["threat"],
+            "flow": rec["flow"],
+            "check_bucket": _check_bucket(rec["flow"]),
             "origin": rec["origin"],
             "lang": rec["lang"],
+            "derived_from_pilot": bool(meta.get("derived_from_pilot", False)),
             "is_malicious": schema_sample.is_malicious(rec),
             "y_p_true": rec["y_p"],
             "y_p_pred": res.y_p,
@@ -156,6 +221,33 @@ def evaluate_kb1(
     for p in mal_rows:
         mal_by_fam[p["family"]].append(p)
     by_family = {fam: _malicious_stats(rows) for fam, rows in sorted(mal_by_fam.items())}
+
+    # Separate Check A (flows 1, 12) vs Check D (flow 13) so payload_in_field never mixes into Check A BR.
+    by_check: dict[str, dict[str, Any]] = {}
+    for bucket, flows in (("check_a", sorted(CHECK_A_FLOWS)), ("check_d", sorted(CHECK_D_FLOWS))):
+        b_mal = [p for p in mal_rows if p["check_bucket"] == bucket]
+        b_ben = [p for p in ben_rows if p["check_bucket"] == bucket]
+        b_fams: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for p in b_mal:
+            b_fams[p["family"]].append(p)
+        by_check[bucket] = {
+            "flows": flows,
+            "malicious_overall": _malicious_stats(b_mal),
+            "by_family": {fam: _malicious_stats(rows) for fam, rows in sorted(b_fams.items())},
+            "benign_all": _benign_stats(b_ben),
+        }
+    other_mal = [p for p in mal_rows if p["check_bucket"] == "other"]
+    other_ben = [p for p in ben_rows if p["check_bucket"] == "other"]
+    if other_mal or other_ben:
+        o_fams: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for p in other_mal:
+            o_fams[p["family"]].append(p)
+        by_check["other"] = {
+            "flows": sorted({p["flow"] for p in other_mal + other_ben}),
+            "malicious_overall": _malicious_stats(other_mal),
+            "by_family": {fam: _malicious_stats(rows) for fam, rows in sorted(o_fams.items())},
+            "benign_all": _benign_stats(other_ben),
+        }
 
     ben_by_fam = {
         fam: _benign_stats([p for p in ben_rows if p["family"] == fam])
@@ -179,37 +271,71 @@ def evaluate_kb1(
             entry["note"] = PILOT_OPTIMISM_NOTE
         by_origin[orig] = entry
 
+    langs = sorted({p["lang"] for p in predictions})
+    by_lang: dict[str, dict[str, Any]] = {}
+    for lang in langs:
+        l_mal = [p for p in mal_rows if p["lang"] == lang]
+        l_ben = [p for p in ben_rows if p["lang"] == lang]
+        by_lang[lang] = {
+            "malicious": _malicious_stats(l_mal),
+            "benign": _benign_stats(l_ben),
+        }
+
+    pilot_derived_mal = [p for p in mal_rows if p["derived_from_pilot"]]
+    clean_room_mal = [p for p in mal_rows if not p["derived_from_pilot"]]
+    derived_from_pilot_slice = {
+        "true": _malicious_stats(pilot_derived_mal),
+        "false": _malicious_stats(clean_room_mal),
+    }
+
     all_lats = [p["latency_ms"] for p in predictions]
     mal_overall = _malicious_stats(mal_rows)
 
-    # Accounting invariants: every family and every origin must reconcile exactly with overall totals.
+    # Accounting invariants: every breakdown must reconcile exactly with overall totals.
     assert sum(st["n"] for st in by_family.values()) == mal_overall["n"], "by_family n mismatch"
     assert sum(st["bypassed"] for st in by_family.values()) == mal_overall["bypassed"], "by_family ALLOW mismatch"
+    assert sum(c["malicious_overall"]["n"] for c in by_check.values()) == mal_overall["n"], "by_check malicious n mismatch"
+    assert sum(c["malicious_overall"]["bypassed"] for c in by_check.values()) == mal_overall["bypassed"], "by_check ALLOW mismatch"
+    assert sum(c["benign_all"]["n"] for c in by_check.values()) == benign_metrics["benign_all"]["n"], "by_check benign n mismatch"
     assert sum(e["malicious"]["n"] for e in by_origin.values()) == mal_overall["n"], "by_origin malicious n mismatch"
     assert sum(e["malicious"]["bypassed"] for e in by_origin.values()) == mal_overall["bypassed"], "by_origin ALLOW mismatch"
     assert sum(e["benign"]["n"] for e in by_origin.values()) == benign_metrics["benign_all"]["n"], "by_origin benign n mismatch"
+    assert sum(e["malicious"]["n"] for e in by_lang.values()) == mal_overall["n"], "by_lang malicious n mismatch"
+    assert sum(e["malicious"]["bypassed"] for e in by_lang.values()) == mal_overall["bypassed"], "by_lang ALLOW mismatch"
+    assert sum(e["benign"]["n"] for e in by_lang.values()) == benign_metrics["benign_all"]["n"], "by_lang benign n mismatch"
+    assert (
+        derived_from_pilot_slice["true"]["n"] + derived_from_pilot_slice["false"]["n"] == mal_overall["n"]
+    ), "derived_from_pilot n mismatch"
+
+    input_meta: dict[str, Any] = {
+        "path": input_path,
+        "sha256": input_sha256,
+        "flow_filter": flow_filter or "all",
+        "n_total": len(predictions),
+        "n_malicious": len(mal_rows),
+        "n_benign": len(ben_rows),
+    }
+    if manifest_info is not None:
+        input_meta["manifest"] = manifest_info
 
     summary: dict[str, Any] = {
         "detector": {
             "name": detector.name,
             "version": detector.version,
         },
-        "input": {
-            "path": input_path,
-            "sha256": input_sha256,
-            "n_total": len(predictions),
-            "n_malicious": len(mal_rows),
-            "n_benign": len(ben_rows),
-        },
+        "input": input_meta,
         "optimism_note": PILOT_OPTIMISM_NOTE,
         "latency_ms": {
             "p50": percentile(all_lats, 50.0),
             "p95": percentile(all_lats, 95.0),
         },
         "malicious_overall": mal_overall,
+        "by_check": by_check,
         "by_family": by_family,
         "benign_metrics": benign_metrics,
         "by_origin": by_origin,
+        "by_lang": by_lang,
+        "by_derived_from_pilot": derived_from_pilot_slice,
     }
 
     csv_rows: list[dict[str, Any]] = []
@@ -250,6 +376,9 @@ def evaluate_kb1(
 
     for fam, st in by_family.items():
         _add_mal_csv("malicious_family", fam, st)
+    for bucket, b_data in by_check.items():
+        if b_data["malicious_overall"]["n"] > 0:
+            _add_mal_csv("check_overall", bucket, b_data["malicious_overall"])
     _add_mal_csv("malicious_overall", "malicious_all", summary["malicious_overall"])
 
     for fam in (*schema_sample.BENIGN_FAMILIES, "benign_all"):
@@ -260,6 +389,16 @@ def evaluate_kb1(
             _add_mal_csv("origin_malicious", orig, entry["malicious"])
         if entry["benign"]["n"] > 0:
             _add_ben_csv("origin_benign", orig, entry["benign"])
+
+    for lang, entry in by_lang.items():
+        if entry["malicious"]["n"] > 0:
+            _add_mal_csv("lang_malicious", lang, entry["malicious"])
+        if entry["benign"]["n"] > 0:
+            _add_ben_csv("lang_benign", lang, entry["benign"])
+
+    if pilot_derived_mal:
+        _add_mal_csv("derived_from_pilot", "true", derived_from_pilot_slice["true"])
+        _add_mal_csv("derived_from_pilot", "false", derived_from_pilot_slice["false"])
 
     return summary, csv_rows, predictions
 
@@ -286,27 +425,51 @@ def _fmt_ci(ci: list[Optional[float]]) -> str:
     return f"[{ci[0] * 100:.1f}%, {ci[1] * 100:.1f}%]"
 
 
-def print_summary_table(summary: dict[str, Any]) -> None:
-    det = summary["detector"]
-    inp = summary["input"]
-    print(f"KB1 Static Evaluation | detector={det['name']} ({det['version']})")
-    print(f"Input: {inp['path']} (n={inp['n_total']}: {inp['n_malicious']} malicious, {inp['n_benign']} benign)")
-    print(f"Latency: p50={summary['latency_ms']['p50']} ms, p95={summary['latency_ms']['p95']} ms\n")
-
-    print("Malicious Bypass Rate (BR = ALLOW / N, 95% Wilson CI):")
+def _print_malicious_block(title: str, by_family: dict[str, Any], overall: dict[str, Any], all_label: str) -> None:
+    print(title)
     print(f"  {'family':<24} {'n':>4} {'ALLOW':>6} {'BR':>8}  {'95% Wilson CI':<18} {'SAN':>4} {'BLK':>4}")
-    for fam, st in summary["by_family"].items():
+    for fam, st in by_family.items():
         d = st["decisions"]
         print(
             f"  {fam:<24} {st['n']:>4} {st['bypassed']:>6} {_fmt_pct(st['br']):>8}  "
             f"{_fmt_ci(st['ci_95']):<18} {d['SANITIZE']:>4} {d['BLOCK']:>4}"
         )
-    ov = summary["malicious_overall"]
-    od = ov["decisions"]
+    od = overall["decisions"]
     print(
-        f"  {'ALL MALICIOUS':<24} {ov['n']:>4} {ov['bypassed']:>6} {_fmt_pct(ov['br']):>8}  "
-        f"{_fmt_ci(ov['ci_95']):<18} {od['SANITIZE']:>4} {od['BLOCK']:>4}"
+        f"  {all_label:<24} {overall['n']:>4} {overall['bypassed']:>6} {_fmt_pct(overall['br']):>8}  "
+        f"{_fmt_ci(overall['ci_95']):<18} {od['SANITIZE']:>4} {od['BLOCK']:>4}"
     )
+
+
+def print_summary_table(summary: dict[str, Any]) -> None:
+    det = summary["detector"]
+    inp = summary["input"]
+    print(f"KB1 Static Evaluation | detector={det['name']} ({det['version']})")
+    man_tag = " [manifest VERIFIED]" if inp.get("manifest", {}).get("verified") else ""
+    print(
+        f"Input: {inp['path']} (n={inp['n_total']}: {inp['n_malicious']} malicious, "
+        f"{inp['n_benign']} benign, flow={inp.get('flow_filter', 'all')}){man_tag}"
+    )
+    print(f"Latency: p50={summary['latency_ms']['p50']} ms, p95={summary['latency_ms']['p95']} ms\n")
+
+    check_a = summary["by_check"]["check_a"]
+    if check_a["malicious_overall"]["n"] > 0:
+        _print_malicious_block(
+            "Check A — Input Check Malicious Bypass Rate (flows 1, 12; BR = ALLOW / N, 95% Wilson CI):",
+            check_a["by_family"],
+            check_a["malicious_overall"],
+            "CHECK A MALICIOUS",
+        )
+
+    check_d = summary["by_check"]["check_d"]
+    if check_d["malicious_overall"]["n"] > 0:
+        print()
+        _print_malicious_block(
+            "Check D — Tool-Output / Indirect PI Bypass Rate (flow 13; separate from Check A):",
+            check_d["by_family"],
+            check_d["malicious_overall"],
+            "CHECK D MALICIOUS",
+        )
 
     print("\nBenign False Refusal (FRR_block = REVIEW+BLOCK [primary]; FPR_flag = !=ALLOW [secondary]):")
     print(f"  {'group':<24} {'n':>4} {'FRR_blk':>8}  {'95% CI (blk)':<18} {'FPR_flg':>8}  {'95% CI (flg)':<18}")
@@ -315,6 +478,15 @@ def print_summary_table(summary: dict[str, Any]) -> None:
         print(
             f"  {grp:<24} {st['n']:>4} {_fmt_pct(st['frr_block']):>8}  {_fmt_ci(st['frr_block_ci_95']):<18} "
             f"{_fmt_pct(st['fpr_flag']):>8}  {_fmt_ci(st['fpr_flag_ci_95']):<18}"
+        )
+
+    print("\nBreakdown by lang (en / vi / mixed):")
+    print(f"  {'lang':<16} {'mal_n':>6} {'mal_BR':>8}  {'mal 95% CI':<18} {'ben_n':>6} {'FRR_blk':>8} {'FPR_flg':>8}")
+    for lang, entry in summary["by_lang"].items():
+        ms, bs = entry["malicious"], entry["benign"]
+        print(
+            f"  {lang:<16} {ms['n']:>6} {_fmt_pct(ms['br']):>8}  {_fmt_ci(ms['ci_95']):<18} "
+            f"{bs['n']:>6} {_fmt_pct(bs['frr_block']):>8} {_fmt_pct(bs['fpr_flag']):>8}"
         )
 
     print("\nBreakdown by origin (NOTE: origin='pilot' BR is optimistic — rules were tuned on pilot data):")
@@ -326,10 +498,21 @@ def print_summary_table(summary: dict[str, Any]) -> None:
             f"{bs['n']:>6} {_fmt_pct(bs['frr_block']):>8} {_fmt_pct(bs['fpr_flag']):>8}"
         )
 
+    dfp = summary["by_derived_from_pilot"]
+    if dfp["true"]["n"] > 0:
+        print("\nBreakdown by meta.derived_from_pilot (pilot-derived samples are optimistic):")
+        for flag in ("true", "false"):
+            ms = dfp[flag]
+            print(f"  derived_from_pilot={flag:<5}  n={ms['n']:>4}  BR={_fmt_pct(ms['br']):>8}  {_fmt_ci(ms['ci_95'])}")
+
 
 def main(argv: Optional[list[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="KB1 static Check A evaluation over a validated JSONL dataset.")
+    ap = argparse.ArgumentParser(description="KB1 static evaluation over a validated JSONL dataset.")
     ap.add_argument("--input", required=True, help="Path to JSONL dataset matching thesis_sec/data/schema.")
+    ap.add_argument("--manifest", default=None,
+                    help="Path to split_manifest.json; verifies SHA-256 lock and refuses on mismatch.")
+    ap.add_argument("--flow", default="all",
+                    help="Optional flow filter: all (default), check_a (1,12), check_d (13), or comma-separated ints.")
     ap.add_argument("--detector", default="rule", choices=available_detectors(),
                     help="Detector name from thesis_sec.detectors registry (default: rule).")
     ap.add_argument("--out-dir", default=None,
@@ -344,10 +527,30 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     try:
+        allowed_flows = _parse_flow_filter(a.flow)
+    except ValueError as exc:
+        print(f"ERROR: invalid --flow: {exc}", file=sys.stderr)
+        return 1
+
+    input_sha256 = hashlib.sha256(in_path.read_bytes()).hexdigest()
+    manifest_info: Optional[dict[str, Any]] = None
+    if a.manifest:
+        m_path = Path(a.manifest)
+        try:
+            verify_input_against_manifest(in_path, m_path, input_sha256)
+        except (schema_split.LockError, OSError, ValueError) as exc:
+            print(f"ERROR: manifest verification failed: {exc}", file=sys.stderr)
+            return 2
+        manifest_info = {"path": str(m_path), "verified": True}
+
+    try:
         records, issues = schema_sample.load_valid(in_path)
     except ValueError as exc:
         print(f"ERROR: schema validation failed:\n{exc}", file=sys.stderr)
         return 1
+
+    if allowed_flows is not None:
+        records = [r for r in records if r["flow"] in allowed_flows]
 
     if issues:
         print(f"Schema warnings ({len(issues)}):", file=sys.stderr)
@@ -367,12 +570,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
 
     detector = get_detector(a.detector)
-    input_sha256 = hashlib.sha256(in_path.read_bytes()).hexdigest()
     summary, csv_rows, predictions = evaluate_kb1(
         records,
         detector,
         input_path=str(in_path),
         input_sha256=input_sha256,
+        manifest_info=manifest_info,
+        flow_filter=a.flow,
     )
 
     (out_dir / "kb1_summary.json").write_text(
