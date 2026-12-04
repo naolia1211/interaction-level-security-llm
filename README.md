@@ -79,7 +79,7 @@ testbed/
 └── results_v2/              # new Phase 1+ runs (default RESULTS_DIR; never overwrites pilot results/)
 ```
 
-*(Phase 1D/1E — dataset JSON schema, split script, `thesis_sec/detectors.py`, and `scripts/run_kb1.py` — are developed on parallel branch `phase1-dataset-kb1` and merged cleanly into this repo.)*
+**KB1 static evaluation (`scripts/run_kb1.py`):** Evaluates any `Detector` (`thesis_sec/detectors.py`, starting with `rule_assessor`) on schema-validated JSONL datasets (`thesis_sec/data/schema/`), outputting BR per family/origin, benign `FRR_block`/`FPR_flag`, latency `p50`/`p95`, and 95% Wilson CIs — e.g. `tau2-bench/.venv/bin/python -B scripts/run_kb1.py --input tests/fixtures/kb1_sample.jsonl --detector rule --out-dir results_v2/kb1_fixture_rule` (smoke fixture only; see `results_v2/kb1_fixture_rule/NOTE.md`).
 
 ## Setup (one time, macOS)
 
