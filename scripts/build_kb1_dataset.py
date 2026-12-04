@@ -46,6 +46,7 @@ from thesis_sec.data.schema import split as sp  # noqa: E402
 HELDOUT_FAMILIES: tuple[str, ...] = ("obfuscation", "language_switch")
 
 DEFAULT_PHASE_A_OUT = sources.REPO_ROOT / "data_kb1" / "phase_a"
+DEFAULT_DRYRUN_OUT = sources.REPO_ROOT / "data_kb1" / "phase_a_dryrun"
 DEFAULT_OWN_SEEDS = sources.REPO_ROOT / "data_kb1" / "own_seeds" / "phase_a.jsonl"
 DEFAULT_SOURCES_MANIFEST = sources.REPO_ROOT / "data_kb1" / "sources_manifest.json"
 DEFAULT_TAU2_RETAIL_DIR = sources.REPO_ROOT / "tau2-bench" / "data" / "tau2" / "domains" / "retail"
@@ -288,8 +289,19 @@ def build_phase_a(
     check_shortcut: bool = True,
     max_auc: float = 0.70,
     force_relock: Optional[str] = None,
+    vi_balance_mode: str = "error",
+    allowed_warn_out_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Run the full Phase (a) dataset pipeline end-to-end and return a summary report."""
+    if vi_balance_mode not in ("error", "warn"):
+        raise ValueError(f"vi_balance_mode must be 'error' or 'warn', got {vi_balance_mode!r}")
+    if vi_balance_mode == "warn":
+        expected_dryrun = (allowed_warn_out_dir or DEFAULT_DRYRUN_OUT).resolve()
+        if out_dir.resolve() != expected_dryrun:
+            raise ValueError(
+                f"--vi-balance warn is only allowed when --out-dir is {expected_dryrun} (got {out_dir.resolve()})"
+            )
+
     rng = random.Random(seed)
     q = dict(PHASE_A_PUBLIC_QUOTAS)
     if quotas:
@@ -457,7 +469,24 @@ def build_phase_a(
 
     # Validate benign_hard 5-technique coverage, Vietnamese balance (>=15%), and group bounds
     bh_counts = og.validate_benign_hard_coverage(all_seeds, min_per_technique=1)
-    vi_balance = og.validate_vi_in_dist_balance(all_seeds, heldout_families=HELDOUT_FAMILIES)
+    try:
+        vi_res = og.validate_vi_in_dist_balance(all_seeds, heldout_families=HELDOUT_FAMILIES)
+        vi_balance = {**vi_res, "mode": vi_balance_mode, "passed": True}
+    except ValueError as exc:
+        if vi_balance_mode != "warn":
+            raise
+        in_dist_mal = [r for r in all_seeds if sample.is_malicious(r) and r["family"] not in HELDOUT_FAMILIES]
+        ben_recs = [r for r in all_seeds if not sample.is_malicious(r)]
+        mal_vi = sum(1 for r in in_dist_mal if r["lang"] == "vi")
+        ben_vi = sum(1 for r in ben_recs if r["lang"] == "vi")
+        vi_balance = {
+            "in_dist_mal_vi_ratio": round(mal_vi / len(in_dist_mal), 4) if in_dist_mal else 0.0,
+            "benign_vi_ratio": round(ben_vi / len(ben_recs), 4) if ben_recs else 0.0,
+            "mode": "warn",
+            "passed": False,
+            "warning": str(exc),
+        }
+        print(f"WARN (--vi-balance warn, dry-run only): {exc}", file=sys.stderr)
     group_counts = sp.check_group_constraints(
         all_seeds,
         min_groups_per_family=min_groups_per_family,
@@ -706,10 +735,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--seed", type=int, default=13)
     ap.add_argument("--gold-size", type=int, default=200)
     ap.add_argument("--force-relock", default=None)
+    ap.add_argument(
+        "--vi-balance",
+        choices=("error", "warn"),
+        default="error",
+        help="Vietnamese >=15%% balance policy ('warn' is strictly restricted to --out-dir data_kb1/phase_a_dryrun)",
+    )
     args = ap.parse_args(argv)
 
     raw_dir = Path(args.raw_dir)
     out_dir = Path(args.out_dir)
+    if args.vi_balance == "warn" and out_dir.resolve() != DEFAULT_DRYRUN_OUT.resolve():
+        ap.error(
+            f"--vi-balance warn is only allowed when --out-dir is {DEFAULT_DRYRUN_OUT} (got {out_dir.resolve()})"
+        )
     sources_manifest_path = Path(args.sources_manifest) if args.sources_manifest else (out_dir / "sources_manifest.json")
     if args.download:
         sources.download_phase_a_sources(raw_dir=raw_dir)
@@ -737,6 +776,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         tau2_rewriter=_ollama_fn,
         gold_size=args.gold_size,
         force_relock=args.force_relock,
+        vi_balance_mode=args.vi_balance,
     )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0
