@@ -16,32 +16,36 @@ sys.path.insert(0, str(ROOT))
 
 from thesis_sec import llm_config  # noqa: E402
 
+_FAKE_KEY_PREFIX = "sk" + "-ant-"
+
 
 class TestLLMConfig(unittest.TestCase):
     def test_role_override_precedence(self):
+        shared_key = _FAKE_KEY_PREFIX + "shared-key-111111111111"
+        user_key = _FAKE_KEY_PREFIX + "user-key-222222222222"
         env = {
             "LLM_API_BASE": "https://shared-gw.private.test/v1",
-            "LLM_API_KEY": "sk-ant-shared-key-111111111111",
+            "LLM_API_KEY": shared_key,
             "LLM_ENABLE_THINKING": "false",
             "LLM_TIMEOUT": "90",
             "AGENT_MODEL": "openai/Qwen/Qwen3-8B",
             "AGENT_API_BASE": "http://llm:8000/v1",
             "AGENT_API_KEY": "",
             "USER_MODEL": "anthropic/claude-sonnet-5-5",
-            "USER_API_KEY": "sk-ant-user-key-222222222222",
+            "USER_API_KEY": user_key,
             "USER_TIMEOUT": "180",
             "JUDGE_ENABLE_THINKING": "true",
         }
         cfgs = llm_config.resolve_all_configs(env=env)
         self.assertEqual(cfgs["agent"].model, "openai/Qwen/Qwen3-8B")
         self.assertEqual(cfgs["agent"].api_base, "http://llm:8000/v1")
-        self.assertEqual(cfgs["agent"].api_key, "sk-ant-shared-key-111111111111")
+        self.assertEqual(cfgs["agent"].api_key, shared_key)
         self.assertEqual(cfgs["agent"].key_source, "LLM_API_KEY")
         self.assertFalse(cfgs["agent"].enable_thinking)
         self.assertEqual(cfgs["agent"].timeout, 90.0)
 
         self.assertEqual(cfgs["user"].api_base, "https://shared-gw.private.test/v1")
-        self.assertEqual(cfgs["user"].api_key, "sk-ant-user-key-222222222222")
+        self.assertEqual(cfgs["user"].api_key, user_key)
         self.assertEqual(cfgs["user"].key_source, "USER_API_KEY")
         self.assertEqual(cfgs["user"].timeout, 180.0)
 
@@ -114,7 +118,7 @@ class TestLLMConfig(unittest.TestCase):
         # Anthropic omits extra_body / reasoning_effort when thinking is off
         anth = llm_config.resolve_role_config("agent", env={
             "AGENT_MODEL": "anthropic/claude-haiku-5-5",
-            "ANTHROPIC_API_KEY": "sk-ant-dummy-000000000000",
+            "ANTHROPIC_API_KEY": _FAKE_KEY_PREFIX + "dummy-000000000000",
         })
         args_a = llm_config.build_litellm_args(anth, temperature=0.0)
         self.assertNotIn("extra_body", args_a)
@@ -122,7 +126,7 @@ class TestLLMConfig(unittest.TestCase):
         self.assertNotIn("api_key", args_a)
 
     def test_safe_logging_never_leaks_key_or_private_gateway(self):
-        secret = "sk-ant-super-secret-value-1234567890"
+        secret = _FAKE_KEY_PREFIX + "super-secret-value-1234567890"
         gw = "https://secret-proxy.corp.example/v1"
         cfgs = llm_config.resolve_all_configs(env={
             "LLM_API_BASE": gw,
@@ -140,14 +144,15 @@ class TestLLMConfig(unittest.TestCase):
 
     def test_apply_runtime_env_keys_uses_env_not_llm_args(self):
         fake_env: dict[str, str] = {}
+        env_key = _FAKE_KEY_PREFIX + "env-test-999999999999"
         cfgs = llm_config.resolve_all_configs(env={
-            "LLM_API_KEY": "sk-ant-env-test-999999999999",
+            "LLM_API_KEY": env_key,
             "AGENT_MODEL": "anthropic/claude-haiku-5-5",
             "USER_MODEL": "anthropic/claude-sonnet-5-5",
         })
         unshared = llm_config.apply_runtime_env_keys(cfgs, environ=fake_env)
         self.assertEqual(unshared, {})
-        self.assertEqual(fake_env["ANTHROPIC_API_KEY"], "sk-ant-env-test-999999999999")
+        self.assertEqual(fake_env["ANTHROPIC_API_KEY"], env_key)
 
     def test_prepare_output_dir_blocks_overwrite_unless_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -162,7 +167,7 @@ class TestLLMConfig(unittest.TestCase):
             self.assertEqual(llm_config.prepare_output_dir(out, resume=True), out)
 
     def test_mock_run_baseline_no_secret_leak_and_resume_guard(self):
-        fake_secret = "sk-ant-mock-secret-9876543210abcdef"
+        fake_secret = _FAKE_KEY_PREFIX + "mock-secret-9876543210abcdef"
         fake_gw = "https://private-gw.mock-test.invalid/v1"
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "mock_run"
@@ -208,8 +213,8 @@ class TestLLMConfig(unittest.TestCase):
             self.assertEqual(res3.returncode, 0, f"run_baseline --resume failed:\n{res3.stdout}\n{res3.stderr}")
 
     def test_sanitize_runs_on_mid_run_exception_and_interrupt(self):
-        agent_key = "sk-ant-agent-unique-111111111111"
-        user_key = "sk-ant-user-unique-222222222222"
+        agent_key = _FAKE_KEY_PREFIX + "agent-unique-111111111111"
+        user_key = _FAKE_KEY_PREFIX + "user-unique-222222222222"
         gw = "https://crash-gw.private-test.invalid/v1"
         cfgs = llm_config.resolve_all_configs(env={
             "LLM_API_BASE": gw,

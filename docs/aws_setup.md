@@ -103,7 +103,7 @@ Host thesis-gpu
   ```
 - [ ] Từ **máy Mac**, đưa file `.env` (cấu hình Mode 2 vLLM) lên EC2 bằng `scp` và khoá quyền `600`:
   ```bash
-  scp -i ~/.ssh/thesis-gpu.pem /Users/mas/Desktop/Thesis/testbed/.env ubuntu@<EC2_IP>:~/testbed/.env
+  scp -i ~/.ssh/thesis-gpu.pem ~/Desktop/Thesis/testbed/.env ubuntu@<EC2_IP>:~/testbed/.env
   ssh thesis-gpu "chmod 600 ~/testbed/.env"
   ```
 - [ ] Chạy script kiểm tra môi trường lần đầu trên EC2:
