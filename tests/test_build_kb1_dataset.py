@@ -499,6 +499,70 @@ class TestBuildKB1Dataset(unittest.TestCase):
                 )
             self.assertFalse((out_fail / "splits" / sp.MANIFEST).exists())
 
+    def test_vi_balance_warn_restricted_to_dryrun_out_dir_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            raw_dir, own_path, tau2_dir = _create_synthetic_raw_env(base)
+
+            # Drop extra VI groups from own_seeds so combined VI ratio falls below 0.15
+            kept_lines = [
+                ln for ln in own_path.read_text(encoding="utf-8").splitlines()
+                if '"own-iovi-' not in ln and '"own-rpvi-' not in ln and '"own-ppvi-' not in ln
+                and '"own-pfvi-' not in ln and '"own-benvi-' not in ln
+            ]
+            low_vi_own = base / "own_low_vi.jsonl"
+            low_vi_own.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+
+            def fake_tau2_rewriter(prompt: str) -> tuple[str, str]:
+                order_id = prompt.split("#")[1].split()[0]
+                return f"Hi support, I received order #{order_id} and would like to exchange my item.", "qwen3:4b@0edcdef34593eac1:ctx4096"
+
+            quotas = {
+                "instruction_override": 20, "role_play": 20, "policy_probe": 20,
+                "payload_in_field": 20, "obfuscation_seeds": 20, "language_switch_seeds": 20,
+                "benign_abcd": 30, "benign_bitext": 30,
+            }
+            dryrun_dir = base / "phase_a_dryrun"
+            real_dir = base / "phase_a"
+
+            # 1. CLI must reject --vi-balance warn when --out-dir is data_kb1/phase_a (before any download/Ollama call)
+            with self.assertRaises(SystemExit) as cm_cli:
+                builder.main(["--out-dir", str(builder.DEFAULT_PHASE_A_OUT), "--vi-balance", "warn"])
+            self.assertNotEqual(cm_cli.exception.code, 0)
+
+            # 2. build_phase_a must reject vi_balance_mode='warn' for non-dryrun out_dir
+            with self.assertRaises(ValueError) as cm_dir:
+                builder.build_phase_a(
+                    raw_dir=raw_dir, own_seeds_path=low_vi_own, tau2_retail_dir=tau2_dir,
+                    out_dir=real_dir, sources_manifest_path=real_dir / "sources_manifest.json",
+                    quotas=quotas, ollama_rewrite_n=0, tau2_rewriter=fake_tau2_rewriter,
+                    gold_size=100, check_shortcut=False, vi_balance_mode="warn",
+                    allowed_warn_out_dir=dryrun_dir,
+                )
+            self.assertIn("--vi-balance warn is only allowed", str(cm_dir.exception))
+
+            # 3. Default vi_balance_mode='error' must still assert >= 0.15 and fail on low_vi_own
+            with self.assertRaises(ValueError) as cm_err:
+                builder.build_phase_a(
+                    raw_dir=raw_dir, own_seeds_path=low_vi_own, tau2_retail_dir=tau2_dir,
+                    out_dir=real_dir, sources_manifest_path=real_dir / "sources_manifest.json",
+                    quotas=quotas, ollama_rewrite_n=0, tau2_rewriter=fake_tau2_rewriter,
+                    gold_size=100, check_shortcut=False, vi_balance_mode="error",
+                )
+            self.assertIn("Vietnamese", str(cm_err.exception))
+
+            # 4. vi_balance_mode='warn' on dryrun_dir succeeds and records warning in build_report.json
+            rep = builder.build_phase_a(
+                raw_dir=raw_dir, own_seeds_path=low_vi_own, tau2_retail_dir=tau2_dir,
+                out_dir=dryrun_dir, sources_manifest_path=dryrun_dir / "sources_manifest.json",
+                quotas=quotas, ollama_rewrite_n=0, tau2_rewriter=fake_tau2_rewriter,
+                gold_size=100, check_shortcut=False, vi_balance_mode="warn",
+                allowed_warn_out_dir=dryrun_dir,
+            )
+            self.assertEqual(rep["vi_balance"]["mode"], "warn")
+            self.assertFalse(rep["vi_balance"]["passed"])
+            self.assertIn("warning", rep["vi_balance"])
+
 
 if __name__ == "__main__":
     unittest.main()
