@@ -29,6 +29,7 @@ import json
 import math
 import random
 import sys
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, Union
@@ -792,6 +793,11 @@ def build_phase_a(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "pass1_assigned.jsonl").write_bytes(sp.serialize(assigned_seeds))
+    print(
+        f"[stage] Pass 1 assigned ({len(assigned_seeds)} records) -> contextualizing & Ollama rewrites",
+        file=sys.stderr,
+        flush=True,
+    )
 
     # 5. Contextualize per assigned side:
     #    (a) Wrap/rewrite ALL malicious records first so we know exact empirical Check A goal_appended rates
@@ -967,6 +973,7 @@ def build_phase_a(
     )
 
     # 7. Cross-split leak check, text-only shortcut baseline, and length-only baseline (<= max_auc)
+    print(f"[stage] Pass 2 splits locked in {splits_dir} -> running check-leak", file=sys.stderr, flush=True)
     leak_report = dedup.check_split_leak(
         splits_dir,
         threshold=0.8,
@@ -1042,6 +1049,13 @@ def build_phase_a(
     (out_dir / "build_report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+    print(
+        f"[stage] DONE -> build_report={out_dir / 'build_report.json'} "
+        f"(leak_passed={report['leak_check_passed']}, shortcut_auc={report['shortcut_auc']}, "
+        f"length_only_auc={report['length_only_auc']})",
+        file=sys.stderr,
+        flush=True,
+    )
     return report
 
 
@@ -1075,6 +1089,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--ollama-model", default="qwen3:4b-instruct-2507-q4_K_M")
     ap.add_argument("--ollama-base", default="http://127.0.0.1:11434")
     ap.add_argument("--ollama-num-ctx", type=int, default=4096, help="Context window (num_ctx) passed to Ollama options")
+    ap.add_argument("--ollama-timeout", type=int, default=600, help="Per-request timeout in seconds for Ollama /api/chat (default: 600)")
+    ap.add_argument("--ollama-retries", type=int, default=3, help="Number of retries with backoff on Ollama timeout/connection errors (default: 3)")
     ap.add_argument("--seed", type=int, default=13)
     ap.add_argument("--gold-size", type=int, default=200)
     ap.add_argument("--force-relock", default=None)
@@ -1097,15 +1113,35 @@ def main(argv: Optional[list[str]] = None) -> int:
         sources.download_phase_a_sources(raw_dir=raw_dir)
 
     digest = sources.query_ollama_model_digest(args.ollama_model, api_base=args.ollama_base)
+    rewriter_id = f"{args.ollama_model}@{digest}:ctx{args.ollama_num_ctx}"
+    total_ollama = args.ollama_rewrite_n + len(sources.KB8_TAU2_TASK_IDS)
+    done_ollama = [0]
+    print(
+        f"[build] starting Phase (a) build -> {out_dir} "
+        f"(ollama_calls={total_ollama}, timeout={args.ollama_timeout}s, retries={args.ollama_retries}; "
+        "tip: run with `python -u` when piping through tee)",
+        file=sys.stderr,
+        flush=True,
+    )
 
     def _ollama_fn(prompt: str) -> tuple[str, str]:
-        return sources.ollama_rewrite_prompt(
+        cfile = sources.ollama_cache_file(prompt, rewriter_id, cache_dir=sources.DEFAULT_CACHE_DIR)
+        was_cached = bool(cfile and cfile.is_file())
+        t0 = time.perf_counter()
+        text, rid = sources.ollama_rewrite_prompt(
             prompt,
             model=args.ollama_model,
             api_base=args.ollama_base,
             model_digest=digest,
             num_ctx=args.ollama_num_ctx,
+            timeout=args.ollama_timeout,
+            max_retries=args.ollama_retries,
         )
+        done_ollama[0] += 1
+        dt = time.perf_counter() - t0
+        tag = "cache" if was_cached else "live"
+        print(f"[ollama {done_ollama[0]}/{total_ollama}] {dt:.1f}s ({tag})", file=sys.stderr, flush=True)
+        return text, rid
 
     own_seed_paths = [Path(p) for p in args.own_seeds] if args.own_seeds else [DEFAULT_OWN_SEEDS]
     rep = build_phase_a(

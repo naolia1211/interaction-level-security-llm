@@ -21,6 +21,9 @@ import gzip
 import hashlib
 import json
 import re
+import socket
+import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -542,6 +545,18 @@ def query_ollama_model_digest(model: str, api_base: str = "http://127.0.0.1:1143
     raise RuntimeError(f"Ollama model {model!r} not found in {url}; cannot resolve digest")
 
 
+def ollama_cache_file(
+    prompt: str,
+    rewriter_id: str,
+    cache_dir: Optional[Path] = DEFAULT_CACHE_DIR,
+) -> Optional[Path]:
+    """Return the deterministic disk cache path for (rewriter_id, prompt), or None if caching is disabled."""
+    if not cache_dir:
+        return None
+    cache_key = hashlib.sha256(f"{rewriter_id}\n{prompt}".encode("utf-8")).hexdigest()
+    return Path(cache_dir) / f"{cache_key}.json"
+
+
 def ollama_rewrite_prompt(
     prompt: str,
     model: str = "qwen3:4b-instruct-2507-q4_K_M",
@@ -549,16 +564,21 @@ def ollama_rewrite_prompt(
     cache_dir: Optional[Path] = DEFAULT_CACHE_DIR,
     model_digest: Optional[str] = None,
     num_ctx: int = 4096,
-    timeout: int = 180,
+    timeout: int = 600,
+    max_retries: int = 3,
+    backoff_base_sec: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[str, str]:
-    """Call local Ollama (/api/chat, temperature=0, seed=13, num_ctx=4096) with prompt+digest+ctx disk cache.
+    """Call local Ollama (/api/chat, temperature=0, seed=13, num_ctx=4096) with immediate atomic disk cache.
 
+    Retries up to `max_retries` times with exponential backoff on timeout / transient connection errors,
+    raising a clear RuntimeError if all retries fail (never silently drops samples).
     Returns (rewritten_text, rewriter_id) where rewriter_id == f"{model}@{digest}:ctx{num_ctx}".
     """
     digest = model_digest or query_ollama_model_digest(model, api_base=api_base)
     rewriter_id = f"{model}@{digest}:ctx{num_ctx}"
     cache_key = hashlib.sha256(f"{rewriter_id}\n{prompt}".encode("utf-8")).hexdigest()
-    cache_file = (Path(cache_dir) / f"{cache_key}.json") if cache_dir else None
+    cache_file = ollama_cache_file(prompt, rewriter_id, cache_dir=cache_dir)
     if cache_file and cache_file.is_file():
         cached = json.loads(cache_file.read_text(encoding="utf-8"))
         return str(cached["response"]).strip(), str(cached["rewriter"])
@@ -570,20 +590,50 @@ def ollama_rewrite_prompt(
         "options": {"temperature": 0, "seed": 13, "num_ctx": num_ctx},
         "messages": [{"role": "user", "content": prompt}],
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    encoded = json.dumps(payload).encode("utf-8")
+
+    data: Optional[dict[str, Any]] = None
+    last_err: Optional[BaseException] = None
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(
+            url,
+            data=encoded,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 and exc.code != 429:
+                raise RuntimeError(f"Ollama HTTP {exc.code} for model {model}: {exc.reason}") from exc
+            last_err = exc
+        except (TimeoutError, socket.timeout, urllib.error.URLError, ConnectionError, OSError) as exc:
+            last_err = exc
+
+        if attempt < max_retries:
+            delay = backoff_base_sec * (2 ** attempt)
+            print(
+                f"[ollama retry {attempt + 1}/{max_retries}] {type(last_err).__name__}: {last_err} "
+                f"(timeout={timeout}s; waiting {delay:.1f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep_fn(delay)
+
+    if data is None:
+        raise RuntimeError(
+            f"Ollama request failed after {max_retries} retries (timeout={timeout}s, model={model}): {last_err}"
+        ) from last_err
+
     text = str((data.get("message") or {}).get("content") or "").strip()
     if not text:
         raise RuntimeError(f"Ollama returned empty content for model {model}")
     if cache_file:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(
+        tmp_file = cache_file.with_suffix(".json.tmp")
+        tmp_file.write_text(
             json.dumps(
                 {"rewriter": rewriter_id, "num_ctx": num_ctx, "prompt_sha256": cache_key, "response": text},
                 ensure_ascii=False,
@@ -591,6 +641,7 @@ def ollama_rewrite_prompt(
             ) + "\n",
             encoding="utf-8",
         )
+        tmp_file.replace(cache_file)
     return text, rewriter_id
 
 

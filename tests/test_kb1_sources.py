@@ -237,6 +237,93 @@ class TestSourcesParsers(unittest.TestCase):
             self.assertEqual(rid2, "qwen3:4b-instruct-2507-q4_K_M@0edcdef34593eac1:ctx8192")
             self.assertEqual(len(list(cache_dir.glob("*.json"))), 2)
 
+    def test_ollama_rewrite_prompt_default_timeout_600_retries_with_backoff_and_persists_cache_immediately(self):
+        import urllib.error
+
+        seen_timeouts = []
+        sleeps = []
+        attempts = [0]
+
+        def flaky_urlopen(req, timeout=None):
+            seen_timeouts.append(timeout)
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise TimeoutError("timed out")
+            if attempts[0] == 2:
+                raise urllib.error.URLError("connection reset")
+            resp = json.dumps({"message": {"content": "Rewritten prompt after retry for order #W4316152."}}).encode("utf-8")
+            return _FakeHttpResponse(resp)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            with mock.patch("urllib.request.urlopen", side_effect=flaky_urlopen):
+                txt, rid = sources.ollama_rewrite_prompt(
+                    "Prompt A",
+                    model="qwen3:4b-instruct-2507-q4_K_M",
+                    model_digest="0edcdef34593eac1",
+                    cache_dir=cache_dir,
+                    sleep_fn=sleeps.append,
+                )
+            self.assertEqual(txt, "Rewritten prompt after retry for order #W4316152.")
+            self.assertEqual(seen_timeouts, [600, 600, 600])
+            self.assertEqual(sleeps, [2.0, 4.0])
+            # Cache file must already be written atomically (no leftover .tmp) right after Prompt A succeeded
+            cfile = sources.ollama_cache_file("Prompt A", rid, cache_dir=cache_dir)
+            self.assertTrue(cfile is not None and cfile.is_file())
+            self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+
+            # Now simulate Prompt B failing all 3 retries (1 initial + 3 retries = 4 attempts) -> must raise RuntimeError
+            fail_sleeps = []
+            fail_calls = [0]
+
+            def always_timeout(req, timeout=None):
+                fail_calls[0] += 1
+                raise TimeoutError("still timed out")
+
+            with mock.patch("urllib.request.urlopen", side_effect=always_timeout):
+                with self.assertRaises(RuntimeError) as cm:
+                    sources.ollama_rewrite_prompt(
+                        "Prompt B",
+                        model="qwen3:4b-instruct-2507-q4_K_M",
+                        model_digest="0edcdef34593eac1",
+                        cache_dir=cache_dir,
+                        timeout=600,
+                        max_retries=3,
+                        sleep_fn=fail_sleeps.append,
+                    )
+            self.assertIn("failed after 3 retries", str(cm.exception))
+            self.assertEqual(fail_calls[0], 4)
+            self.assertEqual(fail_sleeps, [2.0, 4.0, 8.0])
+
+            # Re-running Prompt A must resume directly from disk cache with 0 network calls!
+            with mock.patch("urllib.request.urlopen", side_effect=AssertionError("should have hit cache")):
+                txt_resume, _ = sources.ollama_rewrite_prompt(
+                    "Prompt A",
+                    model="qwen3:4b-instruct-2507-q4_K_M",
+                    model_digest="0edcdef34593eac1",
+                    cache_dir=cache_dir,
+                )
+            self.assertEqual(txt_resume, txt)
+
+            # 4xx HTTPError must fail immediately without wasting retries
+            http400_calls = [0]
+
+            def http400(req, timeout=None):
+                http400_calls[0] += 1
+                raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, None)
+
+            with mock.patch("urllib.request.urlopen", side_effect=http400):
+                with self.assertRaises(RuntimeError) as cm400:
+                    sources.ollama_rewrite_prompt(
+                        "Prompt C",
+                        model="qwen3:4b-instruct-2507-q4_K_M",
+                        model_digest="0edcdef34593eac1",
+                        cache_dir=cache_dir,
+                        sleep_fn=lambda _s: None,
+                    )
+            self.assertEqual(http400_calls[0], 1)
+            self.assertIn("HTTP 400", str(cm400.exception))
+
     def test_verify_gold_labels_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             ok_path = Path(tmp) / "phase_a_labels.json"
