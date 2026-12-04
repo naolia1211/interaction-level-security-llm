@@ -201,6 +201,14 @@ def _assert_disjoint_by_id_and_text(
     label: str,
     threshold: float = 0.8,
 ) -> None:
+    for s in disjoint_seeds:
+        meta = s.get("meta") if isinstance(s.get("meta"), dict) else {}
+        if meta.get("goal_appended") and not (isinstance(meta.get("raw_seed_text"), str) and meta["raw_seed_text"].strip()):
+            sid = s.get("source_id") or s.get("id")
+            raise ValueError(
+                f"held-out {label} seed {sid!r} has meta.goal_appended=True without non-empty meta.raw_seed_text "
+                "(pre-goal text is required to prevent Jaccard dilution)"
+            )
     ref_list = [_normalize_seed_for_dedup(r) for r in reference_seeds]
     cand_list = [_normalize_seed_for_dedup(s, default_family=label) for s in disjoint_seeds]
     ref_ids = {r["id"] for r in ref_list}
