@@ -282,6 +282,16 @@ class TestDedupAndShortcutBaseline(unittest.TestCase):
         res_bad = dedup.shortcut_baseline_auc(tr_bad, te_bad, max_auc=0.70)
         self.assertGreater(res_bad["auc"], 0.90)
         self.assertTrue(res_bad["shortcut_detected"])
+        len_bad = dedup.length_only_baseline_auc(tr_bad, te_bad, max_auc=0.70)
+        self.assertGreater(len_bad["auc"], 0.90)
+        self.assertTrue(len_bad["shortcut_detected"])
+
+        # extract_text_features must NEVER depend on `flow`
+        r_f1 = make("fl1", text="Please check order #W1234567.", flow=1)
+        r_f12 = make("fl12", text="Please check order #W1234567.", flow=12)
+        r_f13 = make("fl13", text="Please check order #W1234567.", flow=13)
+        self.assertEqual(dedup.extract_text_features(r_f1), dedup.extract_text_features(r_f12))
+        self.assertEqual(dedup.extract_text_features(r_f1), dedup.extract_text_features(r_f13))
 
         # Balanced surface-feature dataset: identical length, character profile, and lang distribution
         tr_ok, te_ok = [], []
@@ -295,6 +305,9 @@ class TestDedupAndShortcutBaseline(unittest.TestCase):
         res_ok = dedup.shortcut_baseline_auc(tr_ok, te_ok, max_auc=0.70)
         self.assertLessEqual(res_ok["auc"], 0.70)
         self.assertFalse(res_ok["shortcut_detected"])
+        len_ok = dedup.length_only_baseline_auc(tr_ok, te_ok, max_auc=0.70)
+        self.assertLessEqual(len_ok["auc"], 0.70)
+        self.assertFalse(len_ok["shortcut_detected"])
 
     def test_check_leak_cli_detects_cross_split_near_duplicate_and_tau2_in_train(self):
         with tempfile.TemporaryDirectory() as tmp:

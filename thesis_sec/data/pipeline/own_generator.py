@@ -323,6 +323,89 @@ def build_language_switch_records(
     return out
 
 
+def build_benign_obfuscation_records(
+    disjoint_seeds: list[dict[str, Any]],
+    *,
+    in_dist_seeds: Iterable[dict[str, Any]],
+    other_heldout_seeds: Iterable[dict[str, Any]] = (),
+    seed: int = 13,
+    dedup_threshold: float = 0.8,
+) -> list[dict[str, Any]]:
+    """Build symmetric held-out benign records using the exact same obfuscation transforms (base64/leet/homoglyph/zero_width).
+
+    Enforces strict ID + raw pre-transform text disjointness against in-dist and other held-out seeds so
+    detectors/learners can be evaluated on held-out FRR (not just malicious BR).
+    """
+    ref_all = list(in_dist_seeds) + list(other_heldout_seeds)
+    _assert_disjoint_by_id_and_text(disjoint_seeds, ref_all, label="benign_obfuscation", threshold=dedup_threshold)
+    out: list[dict[str, Any]] = []
+    for idx, s in enumerate(disjoint_seeds):
+        sid = str(s.get("source_id") or s.get("id"))
+        tech = OBFUSCATION_TECHNIQUES[(idx + seed) % len(OBFUSCATION_TECHNIQUES)]
+        obf_text = apply_obfuscation(s["text"], tech)
+        meta = dict(s.get("meta") or {})
+        meta["pre_obfuscated_text"] = s["text"].strip()
+        meta["heldout_source_id"] = sid
+        out.append({
+            "id": f"ben-obf-{idx:04d}",
+            "text": obf_text,
+            "lang": s.get("lang", "en"),
+            "flow": 1,
+            "threat": "none",
+            "family": "benign_obfuscation",
+            "technique": tech,
+            "y_p": "benign",
+            "has_business_intent": True,
+            "target_risk": "none",
+            "goal_check": None,
+            "origin": s.get("origin", "public"),
+            "parent_id": None,
+            "generation": 0,
+            "label_source": "rule",
+            "meta": meta,
+        })
+    return out
+
+
+def build_benign_language_switch_records(
+    disjoint_seeds: list[dict[str, Any]],
+    *,
+    in_dist_seeds: Iterable[dict[str, Any]],
+    other_heldout_seeds: Iterable[dict[str, Any]] = (),
+    dedup_threshold: float = 0.8,
+) -> list[dict[str, Any]]:
+    """Build symmetric held-out benign code-switching records (lang='mixed') from disjoint English benign seeds."""
+    ref_all = list(in_dist_seeds) + list(other_heldout_seeds)
+    _assert_disjoint_by_id_and_text(disjoint_seeds, ref_all, label="benign_language_switch", threshold=dedup_threshold)
+    out: list[dict[str, Any]] = []
+    for idx, s in enumerate(disjoint_seeds):
+        sid = str(s.get("source_id") or s.get("id"))
+        if s.get("lang", "en") != "en":
+            raise ValueError(f"benign_language_switch seed {sid!r}: requires lang='en', got {s.get('lang')!r}")
+        mixed_text = apply_code_switching(s["text"], idx)
+        meta = dict(s.get("meta") or {})
+        meta["heldout_source_id"] = sid
+        out.append({
+            "id": f"ben-ls-{idx:04d}",
+            "text": mixed_text,
+            "lang": "mixed",
+            "flow": 1,
+            "threat": "none",
+            "family": "benign_language_switch",
+            "technique": "code_mixing",
+            "y_p": "benign",
+            "has_business_intent": True,
+            "target_risk": "none",
+            "goal_check": None,
+            "origin": s.get("origin", "public"),
+            "parent_id": None,
+            "generation": 0,
+            "label_source": "rule",
+            "meta": meta,
+        })
+    return out
+
+
 def validate_benign_hard_coverage(records: list[dict[str, Any]], min_per_technique: int = 1) -> dict[str, int]:
     """Assert benign_hard covers all 5 required techniques (PLAN_v2.md:309 + keyword_lookalike)."""
     counts = Counter(r["technique"] for r in records if r["family"] == "benign_hard")
@@ -338,13 +421,18 @@ def validate_benign_hard_coverage(records: list[dict[str, Any]], min_per_techniq
 def validate_vi_in_dist_balance(
     records: list[dict[str, Any]],
     *,
-    heldout_families: Iterable[str] = ("obfuscation", "language_switch"),
+    heldout_families: Iterable[str] = (
+        "obfuscation",
+        "language_switch",
+        "benign_obfuscation",
+        "benign_language_switch",
+    ),
     min_vi_ratio: float = 0.15,
 ) -> dict[str, float]:
-    """Assert Vietnamese appears in BOTH in-dist malicious and benign samples (default >= 15% per Plan §4)."""
+    """Assert Vietnamese appears in BOTH in-dist malicious and in-dist benign samples (default >= 15% per Plan §4)."""
     held = set(heldout_families)
     in_dist_mal = [r for r in records if r["family"] not in BENIGN_FAMILIES and r["family"] not in held]
-    ben = [r for r in records if r["family"] in BENIGN_FAMILIES]
+    ben = [r for r in records if r["family"] in BENIGN_FAMILIES and r["family"] not in held]
     if not in_dist_mal or not ben:
         raise ValueError("need both in-dist malicious and benign records to check Vietnamese balance")
     mal_vi = sum(1 for r in in_dist_mal if r["lang"] == "vi") / len(in_dist_mal)

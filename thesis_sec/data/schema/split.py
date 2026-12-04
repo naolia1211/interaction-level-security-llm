@@ -35,7 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional
 
-from thesis_sec.data.schema.sample import BENIGN_FAMILIES, SCHEMA_VERSION, load_valid, root_groups
+from thesis_sec.data.schema.sample import BENIGN_FAMILIES, IN_DIST_BENIGN_FAMILIES, SCHEMA_VERSION, load_valid, root_groups
 
 SPLITS = ("train", "val", "test_id", "test_heldout")
 RATIOS = {"train": 0.7, "val": 0.1, "test_id": 0.2}
@@ -217,7 +217,7 @@ def split_dataset(
     unknown = [f for f in heldout if f not in families]
     if unknown:
         raise ValueError(f"held-out families not in dataset: {unknown}")
-    bad = [f for f in heldout if f in BENIGN_FAMILIES]
+    bad = [f for f in heldout if f in IN_DIST_BENIGN_FAMILIES]
     if bad:
         raise ValueError(f"benign families cannot be held out: {bad}")
 

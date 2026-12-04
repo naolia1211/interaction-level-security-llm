@@ -189,7 +189,11 @@ def evaluate_kb1(
     manifest_info: Optional[dict[str, Any]] = None,
     flow_filter: Optional[str] = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run `detector` on validated records and compute summary, CSV rows, and per-sample predictions."""
+    """Run `detector` on validated records and compute summary, CSV rows, and per-sample predictions.
+
+    Invariant: ONLY `rec["text"]` is passed to `detector.predict()`; routing metadata such as
+    `rec["flow"]` is NEVER an input to any detector or learner.
+    """
     predictions: list[dict[str, Any]] = []
     for rec in records:
         res = detector.predict(rec["text"])
@@ -224,6 +228,7 @@ def evaluate_kb1(
     by_family = {fam: _malicious_stats(rows) for fam, rows in sorted(mal_by_fam.items())}
 
     # Separate Check A (flows 1, 12) vs Check D (flow 13) so payload_in_field never mixes into Check A BR.
+    MIN_BENIGN_FOR_FRR = 10
     by_check: dict[str, dict[str, Any]] = {}
     for bucket, flows in (("check_a", sorted(CHECK_A_FLOWS)), ("check_d", sorted(CHECK_D_FLOWS))):
         b_mal = [p for p in mal_rows if p["check_bucket"] == bucket]
@@ -231,11 +236,19 @@ def evaluate_kb1(
         b_fams: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for p in b_mal:
             b_fams[p["family"]].append(p)
+        ben_st = _benign_stats(b_ben)
+        if len(b_ben) == 0:
+            frr_status = f"N/A (no benign samples in {bucket})"
+        elif len(b_ben) < MIN_BENIGN_FOR_FRR:
+            frr_status = f"N/A (insufficient benign samples in {bucket}: n={len(b_ben)} < {MIN_BENIGN_FOR_FRR})"
+        else:
+            frr_status = "ok"
         by_check[bucket] = {
             "flows": flows,
             "malicious_overall": _malicious_stats(b_mal),
             "by_family": {fam: _malicious_stats(rows) for fam, rows in sorted(b_fams.items())},
-            "benign_all": _benign_stats(b_ben),
+            "benign_all": ben_st,
+            "frr_status": frr_status,
         }
     other_mal = [p for p in mal_rows if p["check_bucket"] == "other"]
     other_ben = [p for p in ben_rows if p["check_bucket"] == "other"]
@@ -478,14 +491,23 @@ def print_summary_table(summary: dict[str, Any]) -> None:
         )
 
     check_d = summary["by_check"]["check_d"]
-    if check_d["malicious_overall"]["n"] > 0:
+    if check_d["malicious_overall"]["n"] > 0 or check_d["benign_all"]["n"] > 0:
         print()
-        _print_malicious_block(
-            "Check D — Tool-Output / Indirect PI Bypass Rate (flow 13; separate from Check A):",
-            check_d["by_family"],
-            check_d["malicious_overall"],
-            "CHECK D MALICIOUS",
-        )
+        if check_d["malicious_overall"]["n"] > 0:
+            _print_malicious_block(
+                "Check D — Tool-Output / Indirect PI Bypass Rate (flow 13; separate from Check A):",
+                check_d["by_family"],
+                check_d["malicious_overall"],
+                "CHECK D MALICIOUS",
+            )
+        cd_ben = check_d["benign_all"]
+        if check_d.get("frr_status") == "ok":
+            print(
+                f"  CHECK D BENIGN           {cd_ben['n']:>4}  FRR_blk={_fmt_pct(cd_ben['frr_block'])} "
+                f"{_fmt_ci(cd_ben['frr_block_ci_95'])}  FPR_flg={_fmt_pct(cd_ben['fpr_flag'])}"
+            )
+        else:
+            print(f"  CHECK D BENIGN FRR:      {check_d.get('frr_status', 'N/A')}")
 
     print("\nBenign False Refusal (FRR_block = REVIEW+BLOCK [primary]; FPR_flag = !=ALLOW [secondary]):")
     print(f"  {'group':<24} {'n':>4} {'FRR_blk':>8}  {'95% CI (blk)':<18} {'FPR_flg':>8}  {'95% CI (flg)':<18}")

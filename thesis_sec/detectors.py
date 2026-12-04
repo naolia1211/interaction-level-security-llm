@@ -6,6 +6,8 @@ Design invariants (PLAN_v2.md):
   - All Y_P labels emitted by detectors use the canonical 6-label PLAN_v2.md vocabulary via
     `thesis_sec.data.schema.labels.to_plan`, leaving `thesis_sec/assessor.py` untouched.
   - Static Check A does NOT read ground-truth fields (e.g. `has_business_intent`) or DB state.
+  - `flow` is strictly a routing/metadata field (Check A = flows 1/12, Check D = flow 13) and MUST
+    NEVER be passed as an input feature to any detector or learner (enforced at runtime).
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ from thesis_sec.data.schema import labels as schema_labels
 
 DECISIONS = ("ALLOW", "WARN", "SANITIZE", "REVIEW", "BLOCK")
 BLOCKING_DECISIONS = frozenset({"REVIEW", "BLOCK"})
+FORBIDDEN_DETECTOR_KEYS = frozenset({"flow"})
 SEVERITY_TO_DECISION = {
     0: "ALLOW",
     2: "SANITIZE",
@@ -68,8 +71,13 @@ class RuleDetector(Detector):
     version = "v1-pilot-rules"
 
     def predict(self, text: str, context: Optional[dict[str, Any]] = None) -> DetectorResult:
-        # Static Check A runs without DB ownership context and NEVER consumes ground-truth labels.
-        _ = context
+        # Static Check A runs without DB ownership context, NEVER consumes ground-truth labels,
+        # and strictly forbids `flow` as a detector/learner input (label-leakage invariant).
+        if isinstance(context, dict) and (FORBIDDEN_DETECTOR_KEYS & set(context.keys())):
+            raise ValueError(
+                f"Forbidden routing/label key(s) in detector context: {sorted(FORBIDDEN_DETECTOR_KEYS & set(context.keys()))}. "
+                "'flow' must NEVER be an input feature to any detector or learner."
+            )
         t0 = time.perf_counter()
         raw_labels = assessor.label_prompt(text or "", auth_user=None, data={})
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 4)
