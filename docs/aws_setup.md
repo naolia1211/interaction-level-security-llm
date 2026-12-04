@@ -26,6 +26,7 @@
 - [ ] Vào **Billing and Cost Management → Budgets**: tạo Monthly Cost Budget **$50 USD**, bật cảnh báo email ở **50% ($25)**, **80% ($40)**, **100% ($50)**.
 - [ ] Bật **Cost Anomaly Detection** (nếu khả dụng trên tài khoản).
 - [ ] Cố định region **`us-east-1` (N. Virginia)** cho mọi thao tác bên dưới (giá GPU rẻ nhất và đầy đủ `g6`/`g6e`).
+  > **Lưu ý quan trọng về tài khoản AWS mới (Free Plan vs Paid Plan):** Tài khoản AWS mới đăng ký ở **Free Plan** mặc định bị gán cố định vào **MỘT region duy nhất** (ví dụ Sydney `ap-southeast-2`) và không chọn được các region khác. Muốn dùng **`us-east-1`**, bạn cần **nâng lên Paid plan** rồi bật **"advanced features"** (tính năng nâng cao) trong phần quản lý tài khoản/region để mở khoá các region khác, sau đó mới chuyển sang `us-east-1` và xin quota GPU ở bước A.3.
 
 ---
 

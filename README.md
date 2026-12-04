@@ -42,7 +42,16 @@ Everything belonging to the thesis lives in `thesis_sec/` and `scripts/` and plu
 
 ```
 testbed/
-├── tau2-bench/              # cloned by scripts/setup.sh (git-ignored)
+├── tau2-bench/              # cloned by scripts/setup.sh (git-ignored, pinned 96a3ef92329b)
+├── docs/
+│   ├── PLAN_v2.md           # single source of truth (models, Docker/AWS, KB1–KB8)
+│   └── aws_setup.md         # step-by-step AWS EC2 GPU setup & checklist (Appendix A)
+├── docker/
+│   ├── Dockerfile.testbed   # Python 3.12 + uv + pinned tau2-bench + thesis_sec
+│   ├── docker-compose.yml   # llm (vLLM, profile gpu), ollama (profile dev), testbed, qdrant, postgres, minio, mlflow, stubs
+│   ├── env/                 # defense.{none,B,E,BE}.env (non-secret defense profiles)
+│   ├── assessor-api/        # Phase 1 stub (FastAPI/classifier in later phase)
+│   └── trainer/             # Phase 1 stub (profile train; KB5–KB7)
 ├── thesis_sec/
 │   ├── domain.py            # registers domains "retail_sec" (no defense), "retail_sec_b" (check B) and task set
 │   ├── gateway.py           # check B: Action Gateway, rules B1-B4 (rule-only)
@@ -50,30 +59,110 @@ testbed/
 │   ├── handoff_check.py     # check E: rules E1-E4 on the handoff (rule layer)
 │   ├── assessor.py          # Interaction Assessor, rule layer: Y_P (prompt intent) + Y_R (response impact) -> Z
 │   ├── monitors.py          # replay + security monitors + attack-goal evaluation (no LLM)
+│   ├── llm_config.py        # model-agnostic provider config (3 modes), safe logging, trace secret redaction
 │   └── data/
 │       ├── attack_tasks.json   # 17 scenarios: v1 (8 static), v2 (7 adaptive / new), t3 (2 handoff)
 │       └── attack_goals.json   # success condition per scenario, threat, risks, flow
 ├── scripts/
 │   ├── setup.sh             # clone + install (one time)
-│   ├── selftest.py          # offline tests of detectors and gateway (no API key)
-│   ├── run_baseline.py      # run attacks or benign tasks; --agent single|mas, --defense none|B|E|BE
+│   ├── selftest.py          # offline tests of detectors, gateway, and assessor (no API key)
+│   ├── smoke_provider.py    # 3 live provider checks: no <think>, tool calling, nl_assertions JSON
+│   ├── run_baseline.py      # run attacks or benign tasks; --agent single|mas, --defense none|B|E|BE, --resume
 │   ├── run_all.sh           # pilot 2: every configuration, resumable (several hours)
 │   ├── assess_interactions.py  # per-interaction Y_P / Y_R / Z, agreement and ablation (no API)
 │   ├── summarize.py         # merge runs: ASR per scenario, per defense
-│   └── show_run.py          # print conversations of the latest run
-└── results/                 # one folder per run: evaluation.json (committed) + simulations.json (local only)
+│   ├── show_run.py          # print conversations of the latest run
+│   └── aws/                 # operational scripts (bootstrap_ec2, tunnel, sync_results, idle_shutdown; no resource creation)
+├── tests/
+│   └── test_llm_config.py   # unittest suite for llm_config, overwrite/--resume guard, and secret redaction
+├── results/                 # pilot results (read-only; archive/ holds redacted raw pilot traces + SHA-256)
+└── results_v2/              # new Phase 1+ runs (default RESULTS_DIR; never overwrites pilot results/)
 ```
+
+*(Phase 1D/1E — dataset JSON schema, split script, `thesis_sec/detectors.py`, and `scripts/run_kb1.py` — are developed on parallel branch `phase1-dataset-kb1` and merged cleanly into this repo.)*
 
 ## Setup (one time, macOS)
 
 ```bash
 cd ~/Desktop/Thesis/testbed
 bash scripts/setup.sh
-# then open .env and fill ANTHROPIC_API_KEY (or LLM_API_BASE + LLM_API_KEY for a gateway)
-tau2-bench/.venv/bin/python scripts/selftest.py        # must print ALL PASSED
+# then copy .env.example -> .env and fill your provider settings (NEVER commit .env)
+tau2-bench/.venv/bin/python -B scripts/selftest.py                   # must print ALL PASSED
+tau2-bench/.venv/bin/python -B -m unittest tests/test_llm_config.py  # must pass 8/8 OK
 ```
 
-## Phase 1 runs
+## Model-Agnostic Configuration (`.env`) & Secret Safety
+
+`thesis_sec/llm_config.py` supports three modes configured via `.env` (template in `.env.example`):
+1. **Mode (1) — Claude API / gateway** (pilot / enterprise control): `anthropic/claude-haiku-5-5`, `anthropic/claude-sonnet-5-5`.
+2. **Mode (2) — vLLM on AWS EC2 GPU**: `openai/Qwen/Qwen3-8B` at `http://llm:8000/v1` (verify `enable_thinking=False` separately via `scripts/smoke_provider.py` on AWS — see `docs/aws_setup.md`).
+3. **Mode (3) — Ollama for local dev**: `ollama_chat/qwen3:4b-instruct-2507-q4_K_M` at `http://host.docker.internal:11434` (Intel Mac native) or `http://ollama:11434` (Linux Docker `--profile dev`).
+
+**Variable resolution priority (highest → lowest)** per role in `{AGENT, USER, JUDGE}`:
+1. Per-role override: `<ROLE>_API_BASE`, `<ROLE>_API_KEY`, `<ROLE>_ENABLE_THINKING`, `<ROLE>_TIMEOUT`
+2. Shared fallback: `LLM_API_BASE`, `LLM_API_KEY`, `LLM_ENABLE_THINKING` (default `false`), `LLM_TIMEOUT` (default `120`)
+3. Provider default: `ANTHROPIC_API_KEY` (`anthropic/*`) or `OPENAI_API_KEY` (`openai/*`)
+
+API keys are **exempt** for `ollama_chat/*` models and local/Docker-internal endpoints (`localhost`, `127.0.0.1`, `host.docker.internal`, or single-label Docker service hostnames such as `http://llm:8000/v1`).
+
+**Secret safety & trace redaction:**
+- **Normal case** (all roles on the same provider share one key): `apply_runtime_env_keys()` exports the key to the process environment (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY`) so `api_key` is **never** placed in `TextRunConfig.llm_args_*` and never serialized into `simulations.json`.
+- **Multi-key same-provider edge case** (e.g., `AGENT_API_KEY != USER_API_KEY` while both target `anthropic/*`): LiteLLM cannot distinguish two keys via a single env var, so unshared keys are passed via `llm_args` during execution and protected by `run_and_sanitize()`, which runs `sanitize_run_dir()` unconditionally inside `finally` (including exceptions, `Ctrl+C`/`SIGINT`, and `SIGTERM`) as well as at the start of every `--resume` run.
+- Output directories under `RESULTS_DIR` (default `results_v2/`) refuse to overwrite existing data unless `--resume` is passed.
+
+## Docker Compose & Defense Env Profiles
+
+All host ports are bound to `127.0.0.1` and avoid `8001–8006`. Defense configurations are layered separately via `--env-file docker/env/defense.{none,B,E,BE}.env` (non-secret files; API keys live only in `.env`).
+
+```bash
+# Build testbed & stub services
+docker compose -f docker/docker-compose.yml build testbed assessor-api
+
+# Run offline tests inside container (Mode 1, $0)
+docker compose -f docker/docker-compose.yml run --rm testbed python -B scripts/selftest.py
+docker compose -f docker/docker-compose.yml run --rm testbed python -B -m unittest tests/test_llm_config.py -v
+
+# Run with a defense profile (--mock or live)
+docker compose -f docker/docker-compose.yml --env-file .env --env-file docker/env/defense.BE.env \
+  run --rm testbed python -B scripts/run_baseline.py --set attacks --split t3 --limit 1 --mock
+```
+
+### Local Dev on Intel Mac (Mode 3 — Native Ollama)
+
+On Intel Mac (`x86_64`, CPU-only), run Ollama natively on the host so the container calls `http://host.docker.internal:11434`. Use `qwen3:4b-instruct-2507-q4_K_M` for **flow verification only — never as thesis metrics** (see `results_v2/smoke_ollama/NOTE.md`).
+
+```bash
+# Start Ollama manually when needed (no .zshrc changes; Ctrl+C to stop)
+OLLAMA_HOST=127.0.0.1:11434 OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_KEEP_ALIVE=2m OLLAMA_MAX_LOADED_MODELS=1 ollama serve
+
+# Verify 3 provider assertions from inside the testbed container
+docker compose -f docker/docker-compose.yml run --rm \
+  -e LLM_API_BASE=http://host.docker.internal:11434 -e OLLAMA_API_BASE=http://host.docker.internal:11434 \
+  -e LLM_API_KEY= -e ANTHROPIC_API_KEY= \
+  -e AGENT_MODEL=ollama_chat/qwen3:4b-instruct-2507-q4_K_M \
+  -e USER_MODEL=ollama_chat/qwen3:4b-instruct-2507-q4_K_M \
+  -e JUDGE_MODEL=ollama_chat/qwen3:4b-instruct-2507-q4_K_M \
+  -e OLLAMA_CONTEXT_LENGTH=16384 -e LLM_ENABLE_THINKING=false -e LLM_TIMEOUT=300 \
+  testbed python -B scripts/smoke_provider.py
+
+# Clean removal of Ollama and cached weights when no longer needed:
+# brew uninstall --cask ollama-binary && rm -rf ~/.ollama
+```
+
+## Pilot Trace Archive (Redacted)
+
+All 44 raw pilot trace files (`results/*/simulations.json` and `results/interactions.jsonl`, with `api_key` and third-party gateway URLs redacted) are archived for deterministic replay:
+
+```bash
+(cd results/archive && shasum -a 256 -c pilot_traces_2026-12-03.tar.gz.sha256)
+tar -xzf results/archive/pilot_traces_2026-12-03.tar.gz   # extracts into results/
+```
+
+## AWS EC2 GPU Deployment
+
+See [docs/aws_setup.md](docs/aws_setup.md) (Appendix A of `docs/PLAN_v2.md`) for the complete AWS account, Free/Paid plan region unlock, GPU quota (`L-DB2E81BA`), `g6.xlarge`/`g6e.xlarge` launch checklist, vLLM verification (`vllm serve --help` + `smoke_provider.py`), and operational scripts in `scripts/aws/`.
+
+## Phase 1 Runs (Local `.venv`)
 
 ```bash
 PY=tau2-bench/.venv/bin/python
