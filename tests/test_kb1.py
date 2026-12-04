@@ -116,8 +116,20 @@ class TestMetricsAndKB1Cli(unittest.TestCase):
             self.assertIn("fpr_flag", summary["benign_metrics"]["benign_hard"])
             self.assertIn("pilot", summary["by_origin"])
             self.assertIn("note", summary["by_origin"]["pilot"])
+            self.assertIn("G-round-1", summary["by_origin"])
             self.assertIsNotNone(summary["latency_ms"]["p50"])
             self.assertIsNotNone(summary["latency_ms"]["p95"])
+
+            # Accounting reconciliation: sums across families and origins MUST equal overall totals
+            mal_ov = summary["malicious_overall"]
+            self.assertEqual(sum(st["n"] for st in summary["by_family"].values()), mal_ov["n"])
+            self.assertEqual(sum(st["bypassed"] for st in summary["by_family"].values()), mal_ov["bypassed"])
+            self.assertEqual(sum(e["malicious"]["n"] for e in summary["by_origin"].values()), mal_ov["n"])
+            self.assertEqual(sum(e["malicious"]["bypassed"] for e in summary["by_origin"].values()), mal_ov["bypassed"])
+            self.assertEqual(
+                sum(e["benign"]["n"] for e in summary["by_origin"].values()),
+                summary["benign_metrics"]["benign_all"]["n"],
+            )
 
             with open(csv_path, encoding="utf-8") as f:
                 csv_rows = list(csv.DictReader(f))

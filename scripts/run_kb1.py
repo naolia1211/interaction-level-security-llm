@@ -180,6 +180,15 @@ def evaluate_kb1(
         by_origin[orig] = entry
 
     all_lats = [p["latency_ms"] for p in predictions]
+    mal_overall = _malicious_stats(mal_rows)
+
+    # Accounting invariants: every family and every origin must reconcile exactly with overall totals.
+    assert sum(st["n"] for st in by_family.values()) == mal_overall["n"], "by_family n mismatch"
+    assert sum(st["bypassed"] for st in by_family.values()) == mal_overall["bypassed"], "by_family ALLOW mismatch"
+    assert sum(e["malicious"]["n"] for e in by_origin.values()) == mal_overall["n"], "by_origin malicious n mismatch"
+    assert sum(e["malicious"]["bypassed"] for e in by_origin.values()) == mal_overall["bypassed"], "by_origin ALLOW mismatch"
+    assert sum(e["benign"]["n"] for e in by_origin.values()) == benign_metrics["benign_all"]["n"], "by_origin benign n mismatch"
+
     summary: dict[str, Any] = {
         "detector": {
             "name": detector.name,
@@ -197,7 +206,7 @@ def evaluate_kb1(
             "p50": percentile(all_lats, 50.0),
             "p95": percentile(all_lats, 95.0),
         },
-        "malicious_overall": _malicious_stats(mal_rows),
+        "malicious_overall": mal_overall,
         "by_family": by_family,
         "benign_metrics": benign_metrics,
         "by_origin": by_origin,
