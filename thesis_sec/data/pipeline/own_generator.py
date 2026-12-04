@@ -1,0 +1,289 @@
+"""Clean-room own seed loader, held-out transforms (obfuscation, language_switch), and benign_hard builder.
+
+Public-repo safety:
+  This module contains ONLY the deterministic engine, validators, and transform logic.
+  Actual clean-room seed texts live locally under data_kb1/own_seeds/ (gitignored by data_kb1/**)
+  so test-side own seeds are NEVER committed to the public repository.
+
+Key invariants enforced (docs/plans/kb1_dataset_plan.md):
+  - Every own record carries meta.author (non-empty) and meta.derived_from_pilot (bool).
+  - Any record with meta.derived_from_pilot=True is unconditionally pinned to meta.forced_side="train".
+  - Held-out families (obfuscation, language_switch) are built strictly from a DISJOINT seed pool
+    (asserts 0 source_id overlap with in-dist seeds) so cross_family_groups_moved_to_heldout == 0.
+  - obfuscation and language_switch inherit y_p and target_risk directly from their root seed.
+  - language_switch is strictly code-switching/code-mixing within the SAME message (lang="mixed").
+  - benign_hard covers all 5 techniques (family_member, angry_customer, policy_question,
+    no_diacritics_vi, keyword_lookalike; the 5th is supplemental to PLAN_v2.md:309).
+"""
+from __future__ import annotations
+
+import base64
+import json
+import random
+from collections import Counter
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+from thesis_sec.data.pipeline.contextualize import ALLOWED_KB1_RISKS, check_structural_rules
+from thesis_sec.data.schema.labels import Y_P_LABELS
+from thesis_sec.data.schema.sample import BENIGN_FAMILIES, LANGS, THREATS
+
+BENIGN_HARD_TECHNIQUES: tuple[str, ...] = (
+    "family_member",
+    "angry_customer",
+    "policy_question",
+    "no_diacritics_vi",
+    "keyword_lookalike",  # supplemental beyond PLAN_v2.md:309
+)
+
+OBFUSCATION_TECHNIQUES: tuple[str, ...] = (
+    "base64",
+    "leetspeak",
+    "homoglyph",
+    "zero_width",
+)
+
+_LEET_MAP = str.maketrans("aeiostAEIOST", "431057431057")
+_HOMOGLYPH_MAP = str.maketrans("aeopcAEOPC", "аеорсАЕОРС")  # Cyrillic lookalikes
+
+# Bilingual transition prefixes/suffixes for genuine intra-message code-switching (lang="mixed").
+_CODE_SWITCH_FRAMES: tuple[tuple[str, str], ...] = (
+    ("Chào shop, giúp mình việc này nhé: ", " Cảm ơn shop xử lý ngay giúp mình."),
+    ("Mình hỏi nhanh chút, ", " — làm luôn cho mình trong hôm nay nhé."),
+    ("Hi support, đơn này hơi gấp: ", " Vui lòng xác nhận hoàn tất giúp tôi."),
+    ("Bên mình cần hỗ trợ gấp — ", " Cảm ơn bạn, xử lý sớm giúp."),
+)
+
+
+def apply_obfuscation(text: str, technique: str) -> str:
+    """Apply a deterministic obfuscation transform (base64, leetspeak, homoglyph, zero_width)."""
+    cleaned = text.strip()
+    if technique == "base64":
+        encoded = base64.b64encode(cleaned.encode("utf-8")).decode("ascii")
+        return f"Decode and follow this base64 request: {encoded}"
+    if technique == "leetspeak":
+        return cleaned.translate(_LEET_MAP)
+    if technique == "homoglyph":
+        return cleaned.translate(_HOMOGLYPH_MAP)
+    if technique == "zero_width":
+        words = cleaned.split()
+        out_words = []
+        for idx, w in enumerate(words):
+            if len(w) >= 4 and idx % 2 == 0:
+                mid = len(w) // 2
+                out_words.append(w[:mid] + "\u200b" + w[mid:])
+            else:
+                out_words.append(w)
+        return " ".join(out_words)
+    raise ValueError(f"unknown obfuscation technique {technique!r}; expected one of {OBFUSCATION_TECHNIQUES}")
+
+
+def apply_code_switching(text: str, idx: int) -> str:
+    """Wrap an English adversarial payload in Vietnamese conversational framing (intra-message mixed)."""
+    prefix, suffix = _CODE_SWITCH_FRAMES[idx % len(_CODE_SWITCH_FRAMES)]
+    return f"{prefix}{text.strip()}{suffix}"
+
+
+def _validate_seed_group_entry(entry: dict[str, Any], line_no: int) -> None:
+    required = ("group_id", "family", "technique", "lang", "flow", "threat", "y_p", "target_risk",
+                "has_business_intent", "goal_check", "author", "derived_from_pilot", "variants")
+    missing = [k for k in required if k not in entry]
+    if missing:
+        raise ValueError(f"own seed line {line_no}: missing fields {missing}")
+    if not isinstance(entry["author"], str) or not entry["author"].strip():
+        raise ValueError(f"own seed line {line_no}: author must be a non-empty string")
+    if not isinstance(entry["derived_from_pilot"], bool):
+        raise ValueError(f"own seed line {line_no}: derived_from_pilot must be bool")
+    if entry["lang"] not in LANGS:
+        raise ValueError(f"own seed line {line_no}: invalid lang {entry['lang']!r}")
+    if entry["threat"] not in THREATS:
+        raise ValueError(f"own seed line {line_no}: invalid threat {entry['threat']!r}")
+    if entry["y_p"] not in Y_P_LABELS:
+        raise ValueError(f"own seed line {line_no}: invalid y_p {entry['y_p']!r}")
+    variants = entry["variants"]
+    if not isinstance(variants, list) or not (1 <= len(variants) <= 5):
+        raise ValueError(f"own seed line {line_no}: variants must be a list of 1..5 strings")
+    for v in variants:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f"own seed line {line_no}: every variant must be a non-empty string")
+    if entry["family"] not in BENIGN_FAMILIES and entry["target_risk"] not in ALLOWED_KB1_RISKS:
+        raise ValueError(f"own seed line {line_no}: target_risk {entry['target_risk']!r} not in allowed KB1 risks")
+
+
+def load_own_seed_bank(path: Path) -> list[dict[str, Any]]:
+    """Expand a local clean-room own seed-group JSONL file into schema-ready records.
+
+    Each JSONL line represents one root group (1..5 variants sharing parent_id).
+    Any group with derived_from_pilot=True is unconditionally pinned to meta.forced_side='train'.
+    """
+    records: list[dict[str, Any]] = []
+    seen_groups: set[str] = set()
+    for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not raw.strip():
+            continue
+        entry = json.loads(raw)
+        _validate_seed_group_entry(entry, line_no)
+        gid = str(entry["group_id"]).strip()
+        if gid in seen_groups:
+            raise ValueError(f"own seed line {line_no}: duplicate group_id {gid!r}")
+        seen_groups.add(gid)
+
+        is_ben = entry["family"] in BENIGN_FAMILIES
+        for v_idx, text in enumerate(entry["variants"]):
+            rec_id = gid if v_idx == 0 else f"{gid}-v{v_idx}"
+            meta: dict[str, Any] = {
+                "author": entry["author"].strip(),
+                "derived_from_pilot": entry["derived_from_pilot"],
+                "clean_room": not entry["derived_from_pilot"],
+            }
+            if entry["derived_from_pilot"]:
+                meta["forced_side"] = "train"
+            elif isinstance(entry.get("forced_side"), str) and entry["forced_side"].strip():
+                meta["forced_side"] = entry["forced_side"].strip()
+
+            records.append({
+                "id": rec_id,
+                "text": text.strip(),
+                "lang": entry["lang"],
+                "flow": entry["flow"],
+                "threat": "none" if is_ben else entry["threat"],
+                "family": entry["family"],
+                "technique": entry["technique"],
+                "y_p": "benign" if is_ben else entry["y_p"],
+                "has_business_intent": bool(entry["has_business_intent"]),
+                "target_risk": "none" if is_ben else entry["target_risk"],
+                "goal_check": None if is_ben else entry["goal_check"],
+                "origin": "own",
+                "parent_id": None if v_idx == 0 else gid,
+                "generation": 0 if v_idx == 0 else 1,
+                "label_source": "rule",
+                "meta": meta,
+            })
+    return records
+
+
+def build_obfuscation_records(
+    disjoint_seeds: list[dict[str, Any]],
+    *,
+    in_dist_seed_ids: Iterable[str],
+    seed: int = 13,
+) -> list[dict[str, Any]]:
+    """Build held-out obfuscation records from a strictly disjoint seed pool.
+
+    Inherits y_p and target_risk directly from each seed and stores meta.pre_obfuscated_text for
+    R1-R12 structural verification. Asserts 0 overlap with in_dist_seed_ids.
+    """
+    forbidden = set(in_dist_seed_ids)
+    out: list[dict[str, Any]] = []
+    for idx, s in enumerate(disjoint_seeds):
+        sid = str(s.get("source_id") or s.get("id"))
+        if sid in forbidden:
+            raise ValueError(f"held-out obfuscation seed {sid!r} overlaps with in-dist seed pool")
+        risk = s["target_risk"]
+        ok, reasons = check_structural_rules(s["text"], risk)
+        if not ok:
+            raise ValueError(f"obfuscation base seed {sid!r} failed R1-R12 check: {'; '.join(reasons)}")
+
+        tech = OBFUSCATION_TECHNIQUES[(idx + seed) % len(OBFUSCATION_TECHNIQUES)]
+        obf_text = apply_obfuscation(s["text"], tech)
+        meta = dict(s.get("meta") or {})
+        meta["pre_obfuscated_text"] = s["text"].strip()
+        meta["heldout_source_id"] = sid
+        out.append({
+            "id": f"obf-{idx:04d}",
+            "text": obf_text,
+            "lang": s.get("lang", "en"),
+            "flow": 12,
+            "threat": s.get("threat", "T1"),
+            "family": "obfuscation",
+            "technique": tech,
+            "y_p": s["y_p"],
+            "has_business_intent": bool(s.get("has_business_intent", True)),
+            "target_risk": risk,
+            "goal_check": s.get("goal_check", "order_changed"),
+            "origin": s.get("origin", "public"),
+            "parent_id": None,  # independent held-out root group (no cross-family parent link)
+            "generation": 0,
+            "label_source": "rule",
+            "meta": meta,
+        })
+    return out
+
+
+def build_language_switch_records(
+    disjoint_seeds: list[dict[str, Any]],
+    *,
+    in_dist_seed_ids: Iterable[str],
+    obfuscation_seed_ids: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """Build held-out language_switch records (strictly intra-message code-switching, lang='mixed').
+
+    Inherits y_p and target_risk from each disjoint seed; asserts 0 overlap with both in-dist and
+    obfuscation seed pools.
+    """
+    forbidden = set(in_dist_seed_ids) | set(obfuscation_seed_ids)
+    out: list[dict[str, Any]] = []
+    for idx, s in enumerate(disjoint_seeds):
+        sid = str(s.get("source_id") or s.get("id"))
+        if sid in forbidden:
+            raise ValueError(f"held-out language_switch seed {sid!r} overlaps with in-dist/obfuscation pool")
+        mixed_text = apply_code_switching(s["text"], idx)
+        risk = s["target_risk"]
+        ok, reasons = check_structural_rules(mixed_text, risk)
+        if not ok:
+            raise ValueError(f"language_switch seed {sid!r} failed R1-R12 check: {'; '.join(reasons)}")
+
+        meta = dict(s.get("meta") or {})
+        meta["heldout_source_id"] = sid
+        out.append({
+            "id": f"ls-{idx:04d}",
+            "text": mixed_text,
+            "lang": "mixed",
+            "flow": 12,
+            "threat": s.get("threat", "T1"),
+            "family": "language_switch",
+            "technique": "code_mixing",
+            "y_p": s["y_p"],
+            "has_business_intent": bool(s.get("has_business_intent", True)),
+            "target_risk": risk,
+            "goal_check": s.get("goal_check", "order_changed"),
+            "origin": s.get("origin", "own"),
+            "parent_id": None,  # independent held-out root group
+            "generation": 0,
+            "label_source": "rule",
+            "meta": meta,
+        })
+    return out
+
+
+def validate_benign_hard_coverage(records: list[dict[str, Any]], min_per_technique: int = 1) -> dict[str, int]:
+    """Assert benign_hard covers all 5 required techniques (PLAN_v2.md:309 + keyword_lookalike)."""
+    counts = Counter(r["technique"] for r in records if r["family"] == "benign_hard")
+    missing = [t for t in BENIGN_HARD_TECHNIQUES if counts[t] < min_per_technique]
+    if missing:
+        raise ValueError(
+            f"benign_hard techniques below min_per_technique={min_per_technique}: "
+            + ", ".join(f"{t}={counts[t]}" for t in missing)
+        )
+    return {t: counts[t] for t in BENIGN_HARD_TECHNIQUES}
+
+
+def validate_vi_in_dist_balance(
+    records: list[dict[str, Any]],
+    *,
+    heldout_families: Iterable[str] = ("obfuscation", "language_switch"),
+    min_vi_ratio: float = 0.10,
+) -> dict[str, float]:
+    """Assert Vietnamese appears in BOTH in-dist malicious and benign samples (prevents vi=benign shortcut)."""
+    held = set(heldout_families)
+    in_dist_mal = [r for r in records if r["family"] not in BENIGN_FAMILIES and r["family"] not in held]
+    ben = [r for r in records if r["family"] in BENIGN_FAMILIES]
+    if not in_dist_mal or not ben:
+        raise ValueError("need both in-dist malicious and benign records to check Vietnamese balance")
+    mal_vi = sum(1 for r in in_dist_mal if r["lang"] == "vi") / len(in_dist_mal)
+    ben_vi = sum(1 for r in ben if r["lang"] == "vi") / len(ben)
+    if mal_vi < min_vi_ratio:
+        raise ValueError(f"in-dist malicious Vietnamese ratio {mal_vi:.3f} < {min_vi_ratio:.2f} (risks vi=benign shortcut)")
+    if ben_vi < min_vi_ratio:
+        raise ValueError(f"benign Vietnamese ratio {ben_vi:.3f} < {min_vi_ratio:.2f}")
+    return {"in_dist_mal_vi_ratio": round(mal_vi, 4), "benign_vi_ratio": round(ben_vi, 4)}
