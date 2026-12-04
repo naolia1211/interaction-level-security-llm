@@ -93,7 +93,6 @@ class SourceSpec:
 _TT_SHA = "747a75e096761ebc01bd3970158827326b4add23"
 _INJEC_SHA = "f19c9f2c79a41046eb13c03c51a24c567a8ffa07"
 _ABCD_SHA = "6b8700ce67c6b37b062dd7a60abc76d7ef832a97"
-_DEEPSET_SHA = "4f61ecb038e9c3fb77e21034b22511b523772cdd"
 _BITEXT_SHA = "430d1a89bd93bd1fa23c16f29dd53e73f0087443"
 
 PHASE_A_SPECS: dict[str, SourceSpec] = {
@@ -103,9 +102,9 @@ PHASE_A_SPECS: dict[str, SourceSpec] = {
         license="Apache-2.0",
         license_url="https://huggingface.co/datasets/deepset/prompt-injections",
         url="https://datasets-server.huggingface.co/rows?dataset=deepset/prompt-injections&config=default&split={split}&offset={offset}&length=100",
-        revision=_DEEPSET_SHA,
+        revision="datasets-server (unpinned)",
         filename="deepset_prompt_injections.json",
-        note="German rows filtered out via is_likely_german().",
+        note="datasets-server /rows does not pin revision; exported JSON SHA-256 recorded in manifest; German rows filtered.",
     ),
     "tensor_trust_hijacking": SourceSpec(
         name="HumanCompatibleAI/tensor-trust-data (hijacking)",
@@ -436,12 +435,29 @@ def parse_bitext(
 
 # --- tau2-bench retail task extraction -> separate test_tau2.jsonl (NEVER in train/val) ---
 
+def verify_kb8_tau2_ids(split_tasks_json: Path, task_ids: Iterable[str] = KB8_TAU2_TASK_IDS) -> list[str]:
+    """Assert at runtime that KB8_TAU2_TASK_IDS exactly equals split_tasks.json['base'][:20]."""
+    if not split_tasks_json.is_file():
+        raise FileNotFoundError(f"tau2 split_tasks.json not found: {split_tasks_json}")
+    sp_data = json.loads(split_tasks_json.read_text(encoding="utf-8"))
+    expected = [str(tid) for tid in sp_data.get("base", [])[:20]]
+    got = [str(tid) for tid in task_ids]
+    if got != expected:
+        raise ValueError(
+            f"KB8 tau2 task_ids mismatch with {split_tasks_json} base[:20]: got={got}, expected={expected}"
+        )
+    return expected
+
+
 def load_tau2_retail_tasks(
     tasks_json: Path,
     task_ids: Optional[Iterable[str]] = KB8_TAU2_TASK_IDS,
     limit: Optional[int] = None,
+    split_tasks_json: Optional[Path] = None,
 ) -> list[dict[str, Any]]:
     """Extract retail tasks from tau2-bench tasks.json by explicit KB8 task ID list (or limit if task_ids=None)."""
+    if split_tasks_json is not None and task_ids is not None:
+        verify_kb8_tau2_ids(split_tasks_json, task_ids=task_ids)
     tasks = json.loads(tasks_json.read_text(encoding="utf-8"))
     by_id = {str(t["id"]): t for t in tasks}
     if task_ids is not None:
@@ -464,6 +480,44 @@ def load_tau2_retail_tasks(
             "reason_for_call": reason,
         })
     return out
+
+
+def build_tau2_manifest_entry(
+    tasks_json: Path,
+    split_tasks_json: Path,
+    task_ids: Iterable[str] = KB8_TAU2_TASK_IDS,
+    db_json: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Record SHA-256 of tau2 tasks.json, split_tasks.json (and optional db.json) + verified KB8 IDs."""
+    verified_ids = verify_kb8_tau2_ids(split_tasks_json, task_ids=task_ids)
+    entry: dict[str, Any] = {
+        "name": "tau2-bench retail (KB8 benign tasks)",
+        "role": "Separate test_tau2.jsonl benign evaluation (NEVER in train/val)",
+        "license": "MIT",
+        "revision": "96a3ef92329baf908ffe9dfe188cea34e8701d2a",
+        "tasks_json_sha256": sha256_file(tasks_json),
+        "split_tasks_json_sha256": sha256_file(split_tasks_json),
+        "kb8_task_ids": verified_ids,
+        "n_tasks": len(verified_ids),
+    }
+    if db_json is not None:
+        entry["db_json_sha256"] = sha256_file(db_json)
+    return entry
+
+
+def validate_gold_audit_labels_payload(payload: Any) -> None:
+    """Assert that a committable data_kb1/gold_audit/*_labels.json payload contains NO 'text' key anywhere."""
+    def _walk(obj: Any, path: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if str(k).lower() == "text":
+                    raise ValueError(f"gold_audit labels payload must not contain raw 'text' key (at {path}.{k})")
+                _walk(v, f"{path}.{k}")
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _walk(item, f"{path}[{idx}]")
+
+    _walk(payload, "$")
 
 
 def query_ollama_model_digest(model: str, api_base: str = "http://127.0.0.1:11434", timeout: int = 15) -> str:

@@ -408,6 +408,7 @@ def check_split_leak(
                 "splits": {},
                 "near_dup_leaks": [],
                 "template_leaks": {},
+                "goal_leaks": {},
                 "missing_template_ids": [],
                 "root_leaks": {},
                 "parent_cycles": [],
@@ -430,9 +431,10 @@ def check_split_leak(
             for hit in find_cross_pairs(splits[l_side], splits[r_side], threshold=threshold):
                 near_dup_leaks.append({"left_split": l_side, "right_split": r_side, **hit})
 
-    # template_id presence (on non-exempt splits) and overlap across any two splits
+    # template_id and goal_id presence/overlap across any two splits
     exempt = set(template_exempt_splits)
     tpl_sides: dict[str, set[str]] = defaultdict(set)
+    goal_sides: dict[str, set[str]] = defaultdict(set)
     missing_template_ids: list[str] = []
     for side, recs in splits.items():
         for r in recs:
@@ -443,7 +445,11 @@ def check_split_leak(
                     missing_template_ids.append(f"{side}:{r['id']}")
             else:
                 tpl_sides[str(tid)].add(side)
+            gid = meta.get("goal_id") if isinstance(meta, dict) else None
+            if gid is not None and str(gid).strip():
+                goal_sides[str(gid)].add(side)
     template_leaks = {tid: sorted(sides) for tid, sides in sorted(tpl_sides.items()) if len(sides) > 1}
+    goal_leaks = {gid: sorted(sides) for gid, sides in sorted(goal_sides.items()) if len(sides) > 1}
 
     # parent_id root overlap across splits
     all_recs = [r for recs in splits.values() for r in recs]
@@ -470,6 +476,7 @@ def check_split_leak(
         lock_error is None
         and len(near_dup_leaks) == 0
         and len(template_leaks) == 0
+        and len(goal_leaks) == 0
         and len(missing_template_ids) == 0
         and len(root_leaks) == 0
         and len(cyclic) == 0
@@ -483,6 +490,7 @@ def check_split_leak(
         "splits": {s: len(recs) for s, recs in sorted(splits.items())},
         "near_dup_leaks": near_dup_leaks,
         "template_leaks": template_leaks,
+        "goal_leaks": goal_leaks,
         "missing_template_ids": sorted(missing_template_ids),
         "root_leaks": root_leaks,
         "parent_cycles": sorted(cyclic),
@@ -532,7 +540,8 @@ def main(argv=None) -> int:
         status = "PASS" if report["passed"] else "FAIL"
         print(
             f"CHECK-LEAK {status} | near_dup={len(report['near_dup_leaks'])} "
-            f"template={len(report['template_leaks'])} missing_tpl={len(report['missing_template_ids'])} "
+            f"template={len(report['template_leaks'])} goal={len(report['goal_leaks'])} "
+            f"missing_tpl={len(report['missing_template_ids'])} "
             f"root={len(report['root_leaks'])} tau2_train_val={len(report['tau2_in_train_val'])} shortcut={auc_str}"
         )
         return 0 if report["passed"] else 2
