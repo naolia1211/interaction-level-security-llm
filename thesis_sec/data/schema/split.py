@@ -508,7 +508,9 @@ def main(argv=None) -> int:
     ap.add_argument("--heldout", default=None, help="comma-separated held-out families (explicit, required)")
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
     ap.add_argument("--pass2", action="store_true",
-                    help="enable strict Pass-2 invariants (require_forced, require_template_id, group bounds)")
+                    help="Pass-2 mode (required with --out unless --single-pass): enforces forced_side, template_id, group bounds")
+    ap.add_argument("--single-pass", action="store_true",
+                    help="explicit legacy single-pass mode for --out (disables Pass-2 forced_side/template_id defaults)")
     ap.add_argument("--require-forced", action="store_true",
                     help="require every record to carry a non-auto meta.forced_side")
     ap.add_argument("--require-template-id", action="store_true",
@@ -540,6 +542,8 @@ def main(argv=None) -> int:
         ap.error("--in and --heldout are required unless --verify is used")
     if bool(args.assign_only) == bool(args.out):
         ap.error("specify exactly one of --out or --assign-only")
+    if args.out and (args.pass2 == args.single_pass):
+        ap.error("with --out, specify exactly one of --pass2 or --single-pass")
 
     heldout = [f.strip() for f in args.heldout.split(",") if f.strip()]
     exempt_splits = tuple(s.strip() for s in args.template_exempt_splits.split(",") if s.strip())
@@ -561,8 +565,7 @@ def main(argv=None) -> int:
                 print(f"WARNING {w}")
             return 0
 
-        # Auto-activate Pass-2 strictness whenever --pass2 is set OR any record carries meta.forced_side.
-        is_pass2 = args.pass2 or args.require_forced or _has_any_forced_side(records)
+        is_pass2 = bool(args.pass2)
         require_forced = is_pass2 or args.require_forced
         require_template_id = is_pass2 or args.require_template_id
         enforce_bounds = is_pass2 if args.enforce_group_bounds is None else args.enforce_group_bounds

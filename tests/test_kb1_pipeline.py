@@ -120,7 +120,7 @@ class TestTwoPassSplitAndConstraints(unittest.TestCase):
             inp_f = Path(tmp) / "bad_forced.jsonl"
             inp_f.write_bytes(sp.serialize(bad_forced))
             with _quiet():
-                self.assertEqual(sp.main(["--in", str(inp_f), "--out", str(Path(tmp) / "cli_f"), "--heldout", "obfuscation"]), 1)
+                self.assertEqual(sp.main(["--in", str(inp_f), "--out", str(Path(tmp) / "cli_f"), "--pass2", "--heldout", "obfuscation"]), 1)
 
             # 1b. Missing template_id on non-exempt split in Pass 2 must fail loudly
             bad_tpl = [dict(r, meta=dict(r["meta"])) for r in wrapped]
