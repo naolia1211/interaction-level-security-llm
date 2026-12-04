@@ -6,29 +6,21 @@ Supports both single-pass and two-pass ("split seeds first, wrap templates after
     python -m thesis_sec.data.schema.split --in SEEDS.jsonl --assign-only ASSIGNED.jsonl \\
         --heldout fam1,fam2 [--seed 13]
 
-  Pass 2 (write locked splits & manifest on wrapped data carrying meta.forced_side):
+  Pass 2 (write locked splits & manifest on wrapped data carrying meta.forced_side + meta.template_id):
     python -m thesis_sec.data.schema.split --in WRAPPED.jsonl --out DIR --heldout fam1,fam2 \\
-        [--seed 13] [--extra-locked test_tau2=TAU2.jsonl] [--enforce-group-bounds] \\
-        [--force-relock "reason"]
+        --pass2 [--seed 13] [--extra-locked test_tau2=TAU2.jsonl] [--force-relock "reason"]
 
   Verify an existing locked split directory:
     python -m thesis_sec.data.schema.split --verify DIR
 
-Rules:
-- Unit of assignment = root group: a sample and every variant derived from it (parent_id chain) always land
-  on the same side. The group's family is the family of its root sample (or of its lowest-generation member
-  when the root lies outside the dataset).
-- Optional per-record meta.forced_side in {"auto", "train", "val", "test", "test_id", "test_heldout"}
-  ("test" is an alias for "test_id") pins a root group to that side. Conflicting forced_side values within a
-  root group, or forcing a held-out family into train/val/test_id, raise ValueError.
-- Held-out families go entirely to test_heldout.jsonl; a group with any member in a held-out family goes
-  there as a whole. benign / benign_hard cannot be held out (they are needed for FRR in test_id).
-- Other families: 70/10/20 by sample count inside each family, groups shuffled with a per-family RNG.
+Strict invariants in Pass 2 (--pass2, or automatically enabled whenever any input record carries meta.forced_side):
+- require_forced=True: every record must have meta.forced_side in {train, val, test, test_id, test_heldout}.
+- require_template_id=True: every record must have non-empty meta.template_id, except splits listed in
+  template_exempt_splits (default: ("test_tau2",)).
+- enforce_group_bounds=True: every family must have >= 20 root groups and every root group <= 5 members.
+- allow_cross_family_heldout=False: asserts cross_family_groups_moved_to_heldout == 0 (always on by default
+  in write_split unless explicitly opted out via allow_cross_family_heldout=True / --allow-cross-family-heldout).
 - Hard template_id disjointness check: no meta.template_id may appear in more than one split side.
-- Outputs train.jsonl, val.jsonl, test_id.jsonl, test_heldout.jsonl (plus any --extra-locked files such as
-  test_tau2.jsonl) and split_manifest.json (seed, held-out families, counts, SHA-256). If DIR already holds a
-  manifest whose locked test hashes differ from the new ones, the split is refused unless --force-relock is
-  given with a reason, which is recorded in the manifest.
 
 Exit codes: 0 ok, 1 bad input or arguments, 2 refused / lock verification failed.
 """
@@ -50,6 +42,7 @@ RATIOS = {"train": 0.7, "val": 0.1, "test_id": 0.2}
 LOCKED = ("test_id", "test_heldout")
 MANIFEST = "split_manifest.json"
 DEFAULT_SEED = 13
+DEFAULT_TEMPLATE_EXEMPT_SPLITS = ("test_tau2",)
 
 FORCED_SIDE_ALIASES = {
     "auto": None,
@@ -107,25 +100,57 @@ def _parse_forced_side(rec: dict) -> Optional[str]:
     return FORCED_SIDE_ALIASES[raw]
 
 
-def _group_forced_side(key: str, members: list[dict]) -> Optional[str]:
-    sides = {s for m in members if (s := _parse_forced_side(m)) is not None}
+def _has_any_forced_side(records: Iterable[dict]) -> bool:
+    return any(_parse_forced_side(r) is not None for r in records)
+
+
+def _group_forced_side(key: str, members: list[dict], require_forced: bool = False) -> Optional[str]:
+    sides = set()
+    missing = []
+    for m in members:
+        s = _parse_forced_side(m)
+        if s is None:
+            missing.append(m.get("id"))
+        else:
+            sides.add(s)
+    if require_forced and missing:
+        raise ValueError(
+            f"root group {key!r} has record(s) missing meta.forced_side in Pass 2: {sorted(missing)[:5]}"
+        )
     if len(sides) > 1:
         raise ValueError(f"root group {key!r} has conflicting meta.forced_side values: {sorted(sides)}")
     return next(iter(sides), None)
 
 
-def check_template_disjoint(splits: dict[str, list[dict]]) -> None:
-    """Assert that no meta.template_id appears in more than one split side."""
+def check_template_disjoint(
+    splits: dict[str, list[dict]],
+    require_template_id: bool = False,
+    exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
+) -> None:
+    """Assert that no meta.template_id appears in more than one split side.
+
+    When require_template_id=True, every record in any split not listed in exempt_splits must carry a
+    non-empty string meta.template_id.
+    """
+    exempt = set(exempt_splits)
     seen: dict[str, set[str]] = defaultdict(set)
+    missing: list[str] = []
     for side, recs in splits.items():
         for r in recs:
             meta = r.get("meta")
-            if isinstance(meta, dict):
-                tid = meta.get("template_id")
-                if tid is not None:
-                    if not isinstance(tid, str) or not tid.strip():
-                        raise ValueError(f"id={r.get('id')!r}: meta.template_id must be a non-empty string")
-                    seen[tid].add(side)
+            tid = meta.get("template_id") if isinstance(meta, dict) else None
+            if tid is None:
+                if require_template_id and side not in exempt:
+                    missing.append(f"{side}:{r.get('id')}")
+                continue
+            if not isinstance(tid, str) or not tid.strip():
+                raise ValueError(f"id={r.get('id')!r}: meta.template_id must be a non-empty string")
+            seen[tid].add(side)
+    if missing:
+        preview = ", ".join(sorted(missing)[:10])
+        raise ValueError(
+            f"missing meta.template_id on {len(missing)} record(s) (exempt_splits={sorted(exempt)}): {preview}"
+        )
     leaked = {tid: sorted(sides) for tid, sides in seen.items() if len(sides) > 1}
     if leaked:
         preview = ", ".join(f"{tid}->{sides}" for tid, sides in sorted(leaked.items())[:10])
@@ -169,6 +194,9 @@ def split_dataset(
     heldout: list[str],
     seed: int = DEFAULT_SEED,
     check_templates: bool = True,
+    require_forced: bool = False,
+    require_template_id: bool = False,
+    template_exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
 ) -> tuple[dict, dict]:
     """Return ({split: records sorted by id}, info). Records must already be schema-valid."""
     families = {r["family"] for r in records}
@@ -192,7 +220,7 @@ def split_dataset(
     for key, members in _groups(records).items():
         fams = {r["family"] for r in members}
         cross_family += len(fams) > 1
-        forced = _group_forced_side(key, members)
+        forced = _group_forced_side(key, members, require_forced=require_forced)
         in_heldout = bool(fams & set(heldout))
 
         if in_heldout:
@@ -242,8 +270,12 @@ def split_dataset(
 
     for s in SPLITS:
         out[s].sort(key=lambda r: r["id"])
-    if check_templates:
-        check_template_disjoint(out)
+    if check_templates or require_template_id:
+        check_template_disjoint(
+            out,
+            require_template_id=require_template_id,
+            exempt_splits=template_exempt_splits,
+        )
 
     info = {
         "heldout_families": heldout,
@@ -261,7 +293,7 @@ def assign_sides(records: list[dict], heldout: list[str], seed: int = DEFAULT_SE
 
     Does NOT write split files or split_manifest.json. Returns (annotated_records_sorted_by_id, info).
     """
-    splits, info = split_dataset(records, heldout, seed=seed, check_templates=False)
+    splits, info = split_dataset(records, heldout, seed=seed, check_templates=False, require_forced=False)
     annotated: list[dict] = []
     for side in SPLITS:
         for rec in splits[side]:
@@ -283,11 +315,33 @@ def write_split(
     input_sha256: Optional[str] = None,
     force_relock: Optional[str] = None,
     extra_locked: Optional[dict[str, list[dict]]] = None,
+    require_forced: bool = False,
+    require_template_id: bool = False,
+    template_exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
+    enforce_group_bounds: bool = False,
+    allow_cross_family_heldout: bool = False,
 ) -> dict:
-    """Split, verify template disjointness and lock, write files and manifest. Returns the manifest."""
+    """Split, verify invariants and lock, write files and manifest. Returns the manifest."""
     if force_relock is not None and not force_relock.strip():
         raise ValueError("--force-relock requires a non-empty reason")
-    splits, info = split_dataset(records, heldout, seed, check_templates=True)
+    if enforce_group_bounds:
+        check_group_constraints(records)
+
+    splits, info = split_dataset(
+        records,
+        heldout,
+        seed,
+        check_templates=True,
+        require_forced=require_forced,
+        require_template_id=require_template_id,
+        template_exempt_splits=template_exempt_splits,
+    )
+    if not allow_cross_family_heldout and info["cross_family_groups_moved_to_heldout"] > 0:
+        raise ValueError(
+            f"cross_family_groups_moved_to_heldout={info['cross_family_groups_moved_to_heldout']} "
+            "(expected 0; held-out seeds must be disjoint from in-dist families, or pass "
+            "allow_cross_family_heldout=True / --allow-cross-family-heldout)"
+        )
 
     extra_splits: dict[str, list[dict]] = {}
     if extra_locked:
@@ -302,7 +356,11 @@ def write_split(
                 raise ValueError(f"extra_locked {name!r} shares record id(s) with main split: {sorted(dup_ids)[:5]}")
             main_ids |= {r["id"] for r in erecs}
             extra_splits[name] = sorted(erecs, key=lambda r: r["id"])
-        check_template_disjoint({**splits, **extra_splits})
+        check_template_disjoint(
+            {**splits, **extra_splits},
+            require_template_id=require_template_id,
+            exempt_splits=template_exempt_splits,
+        )
 
     all_splits = {**splits, **extra_splits}
     locked_names = list(LOCKED) + sorted(extra_splits)
@@ -379,6 +437,37 @@ def write_split(
     return manifest
 
 
+def write_pass2_split(
+    records: list[dict],
+    out_dir,
+    heldout: list[str],
+    seed: int = DEFAULT_SEED,
+    input_path: Optional[str] = None,
+    input_sha256: Optional[str] = None,
+    force_relock: Optional[str] = None,
+    extra_locked: Optional[dict[str, list[dict]]] = None,
+    template_exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
+    enforce_group_bounds: bool = True,
+    allow_cross_family_heldout: bool = False,
+) -> dict:
+    """Pass-2 convenience wrapper with strict defaults ON: require_forced, require_template_id, group bounds, 0 cross-family."""
+    return write_split(
+        records,
+        out_dir,
+        heldout,
+        seed=seed,
+        input_path=input_path,
+        input_sha256=input_sha256,
+        force_relock=force_relock,
+        extra_locked=extra_locked,
+        require_forced=True,
+        require_template_id=True,
+        template_exempt_splits=template_exempt_splits,
+        enforce_group_bounds=enforce_group_bounds,
+        allow_cross_family_heldout=allow_cross_family_heldout,
+    )
+
+
 def verify_locked(split_dir) -> dict:
     """Load the manifest and check every split file still matches its SHA-256. Raises LockError if not."""
     d = Path(split_dir)
@@ -418,10 +507,22 @@ def main(argv=None) -> int:
                     help="Pass 1: assign meta.forced_side per root group and write JSONL without creating splits/manifest")
     ap.add_argument("--heldout", default=None, help="comma-separated held-out families (explicit, required)")
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    ap.add_argument("--pass2", action="store_true",
+                    help="enable strict Pass-2 invariants (require_forced, require_template_id, group bounds)")
+    ap.add_argument("--require-forced", action="store_true",
+                    help="require every record to carry a non-auto meta.forced_side")
+    ap.add_argument("--require-template-id", action="store_true",
+                    help="require every non-exempt record to carry a non-empty meta.template_id")
+    ap.add_argument("--template-exempt-splits", default=",".join(DEFAULT_TEMPLATE_EXEMPT_SPLITS),
+                    help="comma-separated split names exempt from require_template_id (default: test_tau2)")
     ap.add_argument("--extra-locked", action="append", default=[], metavar="NAME=PATH",
                     help="register an extra locked JSONL file (e.g. test_tau2=path/to/tau2.jsonl) in manifest")
-    ap.add_argument("--enforce-group-bounds", action="store_true",
-                    help="assert >=20 root groups per family and <=5 variants per root group")
+    ap.add_argument("--enforce-group-bounds", dest="enforce_group_bounds", action="store_true", default=None,
+                    help="assert >=20 root groups per family and <=5 variants per root group (default ON in Pass 2)")
+    ap.add_argument("--no-enforce-group-bounds", dest="enforce_group_bounds", action="store_false",
+                    help="disable group diversity bounds check (e.g. for small test fixtures)")
+    ap.add_argument("--allow-cross-family-heldout", action="store_true",
+                    help="allow cross_family_groups_moved_to_heldout > 0 (disallowed by default)")
     ap.add_argument("--force-relock", metavar="REASON", default=None,
                     help="allow the locked test set to change; the reason is recorded in the manifest")
     args = ap.parse_args(argv)
@@ -441,13 +542,14 @@ def main(argv=None) -> int:
         ap.error("specify exactly one of --out or --assign-only")
 
     heldout = [f.strip() for f in args.heldout.split(",") if f.strip()]
+    exempt_splits = tuple(s.strip() for s in args.template_exempt_splits.split(",") if s.strip())
     try:
         records, issues = load_valid(args.inp)
         for i in issues:
             print(i)
-        if args.enforce_group_bounds:
-            check_group_constraints(records)
         if args.assign_only:
+            if args.enforce_group_bounds:
+                check_group_constraints(records)
             annotated, info = assign_sides(records, heldout, seed=args.seed)
             out_path = Path(args.assign_only)
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -458,6 +560,13 @@ def main(argv=None) -> int:
             for w in info["warnings"]:
                 print(f"WARNING {w}")
             return 0
+
+        # Auto-activate Pass-2 strictness whenever --pass2 is set OR any record carries meta.forced_side.
+        is_pass2 = args.pass2 or args.require_forced or _has_any_forced_side(records)
+        require_forced = is_pass2 or args.require_forced
+        require_template_id = is_pass2 or args.require_template_id
+        enforce_bounds = is_pass2 if args.enforce_group_bounds is None else args.enforce_group_bounds
+
         extra = _parse_extra_locked(args.extra_locked) if args.extra_locked else None
         m = write_split(
             records,
@@ -468,6 +577,11 @@ def main(argv=None) -> int:
             input_sha256=sha256_file(args.inp),
             force_relock=args.force_relock,
             extra_locked=extra,
+            require_forced=require_forced,
+            require_template_id=require_template_id,
+            template_exempt_splits=exempt_splits,
+            enforce_group_bounds=enforce_bounds,
+            allow_cross_family_heldout=args.allow_cross_family_heldout,
         )
     except LockError as e:
         print(f"REFUSED {e}")

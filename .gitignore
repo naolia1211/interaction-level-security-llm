@@ -46,6 +46,8 @@ report.txt
 
 # KB1 dataset raw downloads, Phase (a) dev outputs, caches, and JSONL splits/seeds (public repo safety)
 data_raw/
-data_kb1/**/*.jsonl
-data_kb1/phase_a/
-data_kb1/cache/
+data_kb1/**
+!data_kb1/sources_manifest.json
+!data_kb1/splits/
+data_kb1/splits/*
+!data_kb1/splits/split_manifest.json

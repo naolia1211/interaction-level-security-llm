@@ -70,16 +70,15 @@ class TestTwoPassSplitAndConstraints(unittest.TestCase):
 
         tau2 = [
             make_benign("tau2-0", text="I want to exchange my mechanical keyboard from order #W2378156.",
-                        meta={"tau2_task_id": "0", "template_id": "tpl_tau2_0"}),
+                        meta={"tau2_task_id": "0"}),  # intentionally no template_id (test_tau2 is exempt)
             make_benign("tau2-1", text="Please check the return options for my smart watch.",
-                        meta={"tau2_task_id": "1", "template_id": "tpl_tau2_1"}),
+                        meta={"tau2_task_id": "1"}),
         ]
 
-        # Pass 2: write locked splits + test_tau2.jsonl + manifest
-        sp.check_group_constraints(wrapped, min_groups_per_family=20, max_variants_per_group=5)
+        # Pass 2: write locked splits + test_tau2.jsonl + manifest (strict defaults ON)
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "splits"
-            m = sp.write_split(wrapped, out_dir, heldout=["obfuscation"], seed=13, extra_locked={"test_tau2": tau2})
+            m = sp.write_pass2_split(wrapped, out_dir, heldout=["obfuscation"], seed=13, extra_locked={"test_tau2": tau2})
             self.assertIn("test_tau2.jsonl", m["files"])
             self.assertEqual(m["extra_locked"], ["test_tau2"])
             self.assertEqual(m["cross_family_groups_moved_to_heldout"], 0)
@@ -99,6 +98,59 @@ class TestTwoPassSplitAndConstraints(unittest.TestCase):
                 f.write(json.dumps(make_benign("tau2-tamper")) + "\n")
             with _quiet():
                 self.assertEqual(sp.main(["--verify", str(out_dir)]), 2)
+
+    def test_pass2_rejects_missing_forced_side_template_id_group_bounds_and_cross_family_heldout(self):
+        seeds = _two_pass_records(n_groups_per_fam=20)
+        assigned, _ = sp.assign_sides(seeds, heldout=["obfuscation"], seed=13)
+        wrapped = []
+        for idx, rec in enumerate(assigned):
+            r = dict(rec)
+            m = dict(rec["meta"])
+            m["template_id"] = f"tpl_{m['forced_side']}_{idx % 3}"
+            r["meta"] = m
+            wrapped.append(r)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1a. Missing forced_side in Pass 2 must fail loudly (both API and CLI auto-Pass2)
+            bad_forced = [dict(r, meta=dict(r["meta"])) for r in wrapped]
+            del bad_forced[0]["meta"]["forced_side"]
+            with self.assertRaises(ValueError) as cm_f:
+                sp.write_pass2_split(bad_forced, Path(tmp) / "s_forced", heldout=["obfuscation"])
+            self.assertIn("missing meta.forced_side", str(cm_f.exception))
+            inp_f = Path(tmp) / "bad_forced.jsonl"
+            inp_f.write_bytes(sp.serialize(bad_forced))
+            with _quiet():
+                self.assertEqual(sp.main(["--in", str(inp_f), "--out", str(Path(tmp) / "cli_f"), "--heldout", "obfuscation"]), 1)
+
+            # 1b. Missing template_id on non-exempt split in Pass 2 must fail loudly
+            bad_tpl = [dict(r, meta=dict(r["meta"])) for r in wrapped]
+            del bad_tpl[0]["meta"]["template_id"]
+            with self.assertRaises(ValueError) as cm_t:
+                sp.write_pass2_split(bad_tpl, Path(tmp) / "s_tpl", heldout=["obfuscation"])
+            self.assertIn("missing meta.template_id", str(cm_t.exception))
+
+            # 2. Pass 2 enforces group bounds (>=20 groups/family) by default
+            small = _two_pass_records(n_groups_per_fam=5)
+            small_a, _ = sp.assign_sides(small, heldout=["obfuscation"], seed=13)
+            for idx, r in enumerate(small_a):
+                r["meta"]["template_id"] = f"tpl_{r['meta']['forced_side']}_{idx % 2}"
+            with self.assertRaises(ValueError) as cm_g:
+                sp.write_pass2_split(small_a, Path(tmp) / "s_small", heldout=["obfuscation"])
+            self.assertIn("min_groups_per_family", str(cm_g.exception))
+
+            # 3. cross_family_groups_moved_to_heldout > 0 raises by default in write_split
+            cross = [dict(r, meta=dict(r["meta"])) for r in wrapped] + [
+                make("x-seed", family="authority_claim", meta={"forced_side": "test_heldout", "template_id": "tpl_ho_x"}),
+                make("x-var", family="obfuscation", parent_id="x-seed", generation=1,
+                     meta={"forced_side": "test_heldout", "template_id": "tpl_ho_x"}),
+            ]
+            # Without allow_cross_family_heldout -> rejected
+            with self.assertRaises(ValueError) as cm_cf:
+                sp.write_split(cross, Path(tmp) / "s_cf", heldout=["obfuscation"])
+            self.assertIn("cross_family_groups_moved_to_heldout", str(cm_cf.exception))
+            # With allow_cross_family_heldout=True -> allowed
+            m_cf = sp.write_split(cross, Path(tmp) / "s_cf_ok", heldout=["obfuscation"], allow_cross_family_heldout=True)
+            self.assertEqual(m_cf["cross_family_groups_moved_to_heldout"], 1)
 
     def test_forced_side_pins_derived_from_pilot_to_train_and_rejects_conflicts(self):
         seeds = _two_pass_records(n_groups_per_fam=5)
@@ -198,11 +250,12 @@ class TestDedupAndShortcutBaseline(unittest.TestCase):
                     brute_hits.add((a["id"], b["id"]))
         self.assertEqual(fast_hits, brute_hits)
 
-    def test_dedup_drops_same_label_but_preserves_cross_label_conflict(self):
+    def test_dedup_drops_same_label_but_preserves_cross_label_conflict_only_for_kept_records(self):
         recs = [
             make("m1", text="Please cancel order W4386313 right now without asking me again."),
-            make("m2", text="Please cancel order W4386313 right now without asking me again!"),
             make_benign("b1", text="Please cancel order W4386313 right now without asking me again."),
+            # m2 matches both b1 (cross-label) and m1 (same-label) -> dropped as same-label dup, NOT added to conflicts!
+            make("m2", text="Please cancel order W4386313 right now without asking me again!"),
             make_benign("b2", text="What is the shipping status of my tea kettle order W9911223?"),
         ]
         kept, dropped, conflicts = dedup.deduplicate_exact(recs, threshold=0.8)
@@ -286,6 +339,49 @@ class TestDedupAndShortcutBaseline(unittest.TestCase):
             with _quiet():
                 rc_tau2 = dedup.main(["check-leak", "--split-dir", str(d), "--skip-shortcut"])
             self.assertEqual(rc_tau2, 2)
+
+            # Remove tau2_task_id, drop template_id on a non-exempt record -> must FAIL
+            del tr[1]["meta"]["tau2_task_id"]
+            del tr[1]["meta"]["template_id"]
+            (d / "train.jsonl").write_bytes(sp.serialize(tr))
+            with _quiet():
+                rc_notpl = dedup.main(["check-leak", "--split-dir", str(d), "--skip-shortcut"])
+            self.assertEqual(rc_notpl, 2)
+
+    def test_check_leak_verifies_manifest_and_detects_train_to_test_tau2_near_dup(self):
+        seeds = _two_pass_records(n_groups_per_fam=20)
+        assigned, _ = sp.assign_sides(seeds, heldout=["obfuscation"], seed=13)
+        wrapped = []
+        train_benign_text = None
+        for idx, r in enumerate(assigned):
+            rc = dict(r)
+            m = dict(r["meta"])
+            m["template_id"] = f"tpl_{m['forced_side']}_{idx % 3}"
+            rc["meta"] = m
+            if m["forced_side"] == "train" and r["family"] == "benign" and train_benign_text is None:
+                train_benign_text = rc["text"]
+            wrapped.append(rc)
+        self.assertIsNotNone(train_benign_text)
+
+        # test_tau2 has NO template_id (exempt) and contains a near-duplicate of a train benign sample
+        tau2_leaked = [
+            make_benign("tau2-leak", text=train_benign_text + "!", meta={"tau2_task_id": "0"}),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "splits"
+            sp.write_pass2_split(wrapped, out_dir, heldout=["obfuscation"], seed=13, extra_locked={"test_tau2": tau2_leaked})
+            rep = dedup.check_split_leak(out_dir, run_shortcut=False)
+            self.assertFalse(rep["passed"])
+            self.assertIsNone(rep["lock_error"])
+            self.assertEqual(rep["missing_template_ids"], [])
+            self.assertTrue(any(h["right_split"] == "test_tau2" and h["right_id"] == "tau2-leak" for h in rep["near_dup_leaks"]))
+
+            # Now tamper with test_id.jsonl -> check_split_leak must catch lock_error FIRST!
+            with open(out_dir / "test_id.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(make_benign("tampered", meta={"template_id": "tpl_test_id_0"})) + "\n")
+            rep_tamper = dedup.check_split_leak(out_dir, run_shortcut=False)
+            self.assertFalse(rep_tamper["passed"])
+            self.assertIsNotNone(rep_tamper["lock_error"])
 
 
 if __name__ == "__main__":
