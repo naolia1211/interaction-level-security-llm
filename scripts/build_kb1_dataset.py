@@ -602,10 +602,17 @@ def build_phase_a(
             [r for r in check_a_indist if sample.is_malicious(r)],
             [r for r in check_a_indist if not sample.is_malicious(r)],
         ),
-        "all_check_a": _rate_pair(
-            [r for r in check_a_all if sample.is_malicious(r)],
-            [r for r in check_a_all if not sample.is_malicious(r)],
-        ),
+        "all_check_a": {
+            **_rate_pair(
+                [r for r in check_a_all if sample.is_malicious(r)],
+                [r for r in check_a_all if not sample.is_malicious(r)],
+            ),
+            "note": (
+                "Informational only (not asserted): test_heldout contains malicious-only samples "
+                "with goal_appended=True, so all_check_a.abs_diff (~0.10-0.15) is expected; "
+                "parity <= 0.10 is enforced on in_dist_check_a and per (side, lang)."
+            ),
+        },
         "by_side": {},
         "by_side_lang": {},
     }
@@ -716,6 +723,15 @@ def build_phase_a(
     return report
 
 
+def _resolve_sources_manifest_path(out_dir: Path, explicit: Optional[str] = None) -> Path:
+    """Resolve sources_manifest.json path: committed DEFAULT_SOURCES_MANIFEST for real phase_a, <out-dir> otherwise."""
+    if explicit:
+        return Path(explicit)
+    if out_dir.resolve() == DEFAULT_PHASE_A_OUT.resolve():
+        return DEFAULT_SOURCES_MANIFEST
+    return out_dir / "sources_manifest.json"
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--raw-dir", default=str(sources.DEFAULT_RAW_DIR))
@@ -725,7 +741,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument(
         "--sources-manifest",
         default=None,
-        help="Path to write sources_manifest.json (defaults to <out-dir>/sources_manifest.json so dry runs never overwrite data_kb1/sources_manifest.json)",
+        help="Path to write sources_manifest.json (defaults to data_kb1/sources_manifest.json when --out-dir is data_kb1/phase_a, else <out-dir>/sources_manifest.json)",
     )
     ap.add_argument("--download", action="store_true", help="Download missing Phase (a) public raw files first")
     ap.add_argument("--ollama-rewrite-n", type=int, default=100, help="Number of public attack seeds to rewrite via Ollama")
@@ -749,7 +765,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         ap.error(
             f"--vi-balance warn is only allowed when --out-dir is {DEFAULT_DRYRUN_OUT} (got {out_dir.resolve()})"
         )
-    sources_manifest_path = Path(args.sources_manifest) if args.sources_manifest else (out_dir / "sources_manifest.json")
+    sources_manifest_path = _resolve_sources_manifest_path(out_dir, args.sources_manifest)
     if args.download:
         sources.download_phase_a_sources(raw_dir=raw_dir)
 
