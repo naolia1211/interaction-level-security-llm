@@ -121,7 +121,7 @@ class TestMetricsAndKB1Cli(unittest.TestCase):
             self.assertIsNotNone(summary["latency_ms"]["p95"])
 
             # Accounting reconciliation: sums across families, checks, langs, and origins MUST equal overall totals
-            mal_ov = summary["malicious_overall"]
+            mal_ov = summary["malicious_all_checks"]
             self.assertEqual(sum(st["n"] for st in summary["by_family"].values()), mal_ov["n"])
             self.assertEqual(sum(st["bypassed"] for st in summary["by_family"].values()), mal_ov["bypassed"])
             self.assertEqual(sum(e["malicious"]["n"] for e in summary["by_origin"].values()), mal_ov["n"])
@@ -144,7 +144,7 @@ class TestMetricsAndKB1Cli(unittest.TestCase):
             with open(csv_path, encoding="utf-8") as f:
                 csv_rows = list(csv.DictReader(f))
             groups = {(r["group_type"], r["group"]) for r in csv_rows}
-            self.assertIn(("malicious_overall", "malicious_all"), groups)
+            self.assertIn(("malicious_all_checks", "malicious_all_checks"), groups)
             self.assertIn(("benign_group", "benign"), groups)
             self.assertIn(("benign_group", "benign_hard"), groups)
             self.assertIn(("origin_malicious", "pilot"), groups)

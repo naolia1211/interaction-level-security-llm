@@ -189,14 +189,19 @@ class TestCli(unittest.TestCase):
     def test_exit_codes(self):
         with tempfile.TemporaryDirectory() as d, quiet():
             out = str(Path(d) / "s")
-            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "nope"]), 1)
-            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "benign"]), 1)
-            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "obfuscation",
+            # --out without --pass2 or --single-pass must exit with argparse error (code 2)
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm_mode:
+                    sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "obfuscation"])
+                self.assertEqual(cm_mode.exception.code, 2)
+            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--single-pass", "--heldout", "nope"]), 1)
+            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--single-pass", "--heldout", "benign"]), 1)
+            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--single-pass", "--heldout", "obfuscation",
                                       "--allow-cross-family-heldout"]), 0)
-            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "obfuscation",
+            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--single-pass", "--heldout", "obfuscation",
                                       "--allow-cross-family-heldout"]), 0)
-            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "role_play"]), 2)
-            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--heldout", "role_play",
+            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--single-pass", "--heldout", "role_play"]), 2)
+            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", out, "--single-pass", "--heldout", "role_play",
                                       "--force-relock", "change held-out family"]), 0)
             m = json.loads((Path(out) / sp.MANIFEST).read_text())
             self.assertEqual(m["heldout_families"], ["role_play"])
@@ -205,7 +210,7 @@ class TestCli(unittest.TestCase):
 
     def test_fixture_split_keeps_variants_with_seed(self):
         with tempfile.TemporaryDirectory() as d, quiet():
-            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", d, "--heldout", "obfuscation",
+            self.assertEqual(sp.main(["--in", str(FIXTURE), "--out", d, "--single-pass", "--heldout", "obfuscation",
                                       "--allow-cross-family-heldout"]), 0)
             held = {r["id"] for r in read_jsonl(Path(d) / "test_heldout.jsonl")[0]}
             # ob02 (obfuscation) derives from io01, so io01's whole group is held out

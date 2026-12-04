@@ -329,7 +329,7 @@ def evaluate_kb1(
             "p50": percentile(all_lats, 50.0),
             "p95": percentile(all_lats, 95.0),
         },
-        "malicious_overall": mal_overall,
+        "malicious_all_checks": mal_overall,
         "by_check": by_check,
         "by_family": by_family,
         "benign_metrics": benign_metrics,
@@ -379,7 +379,7 @@ def evaluate_kb1(
     for bucket, b_data in by_check.items():
         if b_data["malicious_overall"]["n"] > 0:
             _add_mal_csv("check_overall", bucket, b_data["malicious_overall"])
-    _add_mal_csv("malicious_overall", "malicious_all", summary["malicious_overall"])
+    _add_mal_csv("malicious_all_checks", "malicious_all_checks", summary["malicious_all_checks"])
 
     for fam in (*schema_sample.BENIGN_FAMILIES, "benign_all"):
         _add_ben_csv("benign_group", fam, benign_metrics[fam])

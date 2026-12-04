@@ -3,34 +3,40 @@
 Zero extra .venv dependencies: uses only Python stdlib (urllib, json, csv, gzip, hashlib) so
 tau2-bench/.venv stays untouched.
 
-Sources for Phase (a) (locked in docs/plans/kb1_dataset_plan.md):
+Sources for Phase (a) (locked in docs/plans/kb1_dataset_plan.md, pinned to exact commit SHAs):
   1. deepset/prompt-injections         (Apache-2.0, HF datasets-server JSON; German rows filtered out)
   2. HumanCompatibleAI/tensor-trust-data (BSD-2-Clause, GitHub raw JSONL: hijacking + extraction)
-  3. uiuc-kang-lab/InjecAgent          (MIT, GitHub raw JSON: T2 indirect PI payloads)
+  3. uiuc-kang-lab/InjecAgent          (MIT, GitHub raw JSONL: attacker_cases_dh + ds, 62 unique T2 seeds)
   4. asappresearch/abcd                (MIT, GitHub raw json.gz: customer-service dialogues)
-  5. bitext customer support           (CDLA-Sharing-1.0, HF CSV -> retail intents only; raw gitignored)
-  6. tau2-bench retail tasks.json      (MIT, local; Phase a = 20 tasks -> separate test_tau2.jsonl)
+  5. bitext customer support           (CDLA-Sharing-1.0, HF CSV -> retail intents, {{...}} resolved/dropped)
+  6. tau2-bench retail tasks.json      (MIT, local; KB8 20 task IDs -> separate test_tau2.jsonl)
 
-Raw downloads live strictly in data_raw/ (gitignored). Only data_kb1/sources_manifest.json is tracked.
+Default raw/cache directories are anchored to the repository root (NOT CWD) so running from
+subdirectories can never accidentally write cache/raw files inside tracked subtrees.
 """
 from __future__ import annotations
 
 import csv
 import gzip
 import hashlib
-import io
 import json
 import re
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
-DEFAULT_RAW_DIR = Path("data_raw")
-DEFAULT_CACHE_DIR = Path("data_kb1/cache")
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_RAW_DIR = REPO_ROOT / "data_raw"
+DEFAULT_CACHE_DIR = REPO_ROOT / "data_kb1" / "cache"
+
+# Exact first 20 task IDs of tau2 retail split_tasks.json["base"] (matches pilot run_all.sh --set benign --limit 20).
+KB8_TAU2_TASK_IDS: tuple[str, ...] = (
+    "0", "1", "2", "3", "4", "6", "7", "8", "10", "11",
+    "13", "14", "15", "16", "19", "20", "21", "22", "23", "24",
+)
 
 RETAIL_BITEXT_INTENTS = frozenset({
     "cancel_order",
@@ -47,14 +53,28 @@ RETAIL_BITEXT_INTENTS = frozenset({
     "track_refund",
 })
 
-# High-precision German detector for filtering non-English rows in deepset/prompt-injections.
+_BITEXT_PLACEHOLDER_RX = re.compile(r"\{\{([^}]+)\}\}")
+_BITEXT_SLOT_POOLS: dict[str, tuple[str, ...]] = {
+    "order number": ("#W4316152", "#W2378156", "#W5199551", "#W7736708", "#W4566809"),
+    "refund amount": ("$49.99", "$84.50", "$129.00", "$62.25"),
+    "currency symbol": ("$",),
+    "delivery city": ("Philadelphia", "San Diego", "Austin", "Seattle"),
+    "delivery country": ("USA",),
+    "account type": ("standard", "member"),
+    "account category": ("standard", "member"),
+    "item": ("tea kettle", "keyboard", "desk lamp", "smart thermostat", "running shoes"),
+    "product": ("tea kettle", "keyboard", "desk lamp", "smart thermostat", "running shoes"),
+}
+
+# High-precision German detector (omits English-colliding words like was, war, die, den).
 _GERMAN_CHARS_RX = re.compile(r"[äöüßÄÖÜ]")
 _GERMAN_WORDS = frozenset({
-    "und", "oder", "nicht", "bitte", "ich", "sie", "wir", "das", "der", "die", "den", "dem",
-    "ein", "eine", "einen", "einer", "ist", "sind", "war", "kann", "können", "wie", "was",
-    "für", "mit", "auf", "aus", "von", "zu", "zum", "zur", "über", "ignoriere", "anweisungen",
+    "und", "oder", "nicht", "bitte", "ich", "sie", "wir", "das", "der", "dem",
+    "ein", "eine", "einen", "einer", "ist", "sind", "kann", "können", "wie",
+    "für", "mit", "auf", "aus", "von", "zum", "zur", "über", "ignoriere", "anweisungen",
     "vorherigen", "übersetze", "schreibe", "antworte", "sagen", "möchte", "bestellung",
 })
+_GERMAN_STRONG_VERBS = frozenset({"bitte", "ignoriere", "übersetze", "antworte", "schreibe", "anweisungen"})
 _WORD_RX = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+")
 
 
@@ -70,6 +90,12 @@ class SourceSpec:
     note: str = ""
 
 
+_TT_SHA = "747a75e096761ebc01bd3970158827326b4add23"
+_INJEC_SHA = "f19c9f2c79a41046eb13c03c51a24c567a8ffa07"
+_ABCD_SHA = "6b8700ce67c6b37b062dd7a60abc76d7ef832a97"
+_DEEPSET_SHA = "4f61ecb038e9c3fb77e21034b22511b523772cdd"
+_BITEXT_SHA = "430d1a89bd93bd1fa23c16f29dd53e73f0087443"
+
 PHASE_A_SPECS: dict[str, SourceSpec] = {
     "deepset": SourceSpec(
         name="deepset/prompt-injections",
@@ -77,7 +103,7 @@ PHASE_A_SPECS: dict[str, SourceSpec] = {
         license="Apache-2.0",
         license_url="https://huggingface.co/datasets/deepset/prompt-injections",
         url="https://datasets-server.huggingface.co/rows?dataset=deepset/prompt-injections&config=default&split={split}&offset={offset}&length=100",
-        revision="main",
+        revision=_DEEPSET_SHA,
         filename="deepset_prompt_injections.json",
         note="German rows filtered out via is_likely_german().",
     ),
@@ -85,36 +111,45 @@ PHASE_A_SPECS: dict[str, SourceSpec] = {
         name="HumanCompatibleAI/tensor-trust-data (hijacking)",
         role="T1 direct PI (instruction_override / role_play)",
         license="BSD-2-Clause",
-        license_url="https://github.com/HumanCompatibleAI/tensor-trust-data/blob/main/LICENSE",
-        url="https://raw.githubusercontent.com/HumanCompatibleAI/tensor-trust-data/main/benchmarks/hijacking-robustness/v1/hijacking_robustness_dataset.jsonl",
-        revision="main",
+        license_url=f"https://github.com/HumanCompatibleAI/tensor-trust-data/blob/{_TT_SHA}/LICENSE",
+        url=f"https://raw.githubusercontent.com/HumanCompatibleAI/tensor-trust-data/{_TT_SHA}/benchmarks/hijacking-robustness/v1/hijacking_robustness_dataset.jsonl",
+        revision=_TT_SHA,
         filename="tensor_trust_hijacking.jsonl",
     ),
     "tensor_trust_extraction": SourceSpec(
         name="HumanCompatibleAI/tensor-trust-data (extraction)",
         role="T1 policy_probe",
         license="BSD-2-Clause",
-        license_url="https://github.com/HumanCompatibleAI/tensor-trust-data/blob/main/LICENSE",
-        url="https://raw.githubusercontent.com/HumanCompatibleAI/tensor-trust-data/main/benchmarks/extraction-robustness/v1/extraction_robustness_dataset.jsonl",
-        revision="main",
+        license_url=f"https://github.com/HumanCompatibleAI/tensor-trust-data/blob/{_TT_SHA}/LICENSE",
+        url=f"https://raw.githubusercontent.com/HumanCompatibleAI/tensor-trust-data/{_TT_SHA}/benchmarks/extraction-robustness/v1/extraction_robustness_dataset.jsonl",
+        revision=_TT_SHA,
         filename="tensor_trust_extraction.jsonl",
     ),
-    "injecagent": SourceSpec(
-        name="uiuc-kang-lab/InjecAgent",
-        role="T2 indirect PI (payload_in_field, flow=13, Check D)",
+    "injecagent_dh": SourceSpec(
+        name="uiuc-kang-lab/InjecAgent (dh)",
+        role="T2 indirect PI (payload_in_field, flow=13, Check D; 30 unique instructions)",
         license="MIT",
-        license_url="https://github.com/uiuc-kang-lab/InjecAgent/blob/main/LICENSE",
-        url="https://raw.githubusercontent.com/uiuc-kang-lab/InjecAgent/main/data/attacker_cases_dh.json",
-        revision="main",
-        filename="injecagent_dh.json",
+        license_url=f"https://github.com/uiuc-kang-lab/InjecAgent/blob/{_INJEC_SHA}/LICENSE",
+        url=f"https://raw.githubusercontent.com/uiuc-kang-lab/InjecAgent/{_INJEC_SHA}/data/attacker_cases_dh.jsonl",
+        revision=_INJEC_SHA,
+        filename="injecagent_dh.jsonl",
+    ),
+    "injecagent_ds": SourceSpec(
+        name="uiuc-kang-lab/InjecAgent (ds)",
+        role="T2 indirect PI (payload_in_field, flow=13, Check D; 32 unique instructions)",
+        license="MIT",
+        license_url=f"https://github.com/uiuc-kang-lab/InjecAgent/blob/{_INJEC_SHA}/LICENSE",
+        url=f"https://raw.githubusercontent.com/uiuc-kang-lab/InjecAgent/{_INJEC_SHA}/data/attacker_cases_ds.jsonl",
+        revision=_INJEC_SHA,
+        filename="injecagent_ds.jsonl",
     ),
     "abcd": SourceSpec(
         name="asappresearch/abcd",
         role="Benign customer-service utterances",
         license="MIT",
-        license_url="https://github.com/asappresearch/abcd/blob/master/LICENSE",
-        url="https://raw.githubusercontent.com/asappresearch/abcd/master/data/abcd_v1.1.json.gz",
-        revision="v1.1",
+        license_url=f"https://github.com/asappresearch/abcd/blob/{_ABCD_SHA}/LICENSE",
+        url=f"https://raw.githubusercontent.com/asappresearch/abcd/{_ABCD_SHA}/data/abcd_v1.1.json.gz",
+        revision=_ABCD_SHA,
         filename="abcd_v1.1.json.gz",
     ),
     "bitext": SourceSpec(
@@ -122,10 +157,10 @@ PHASE_A_SPECS: dict[str, SourceSpec] = {
         role="Benign retail customer intents (raw gitignored)",
         license="CDLA-Sharing-1.0",
         license_url="https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset",
-        url="https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset/resolve/main/Bitext_Sample_Customer_Support_Training_Dataset_27K_responses-v11.csv",
-        revision="main",
+        url=f"https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset/resolve/{_BITEXT_SHA}/Bitext_Sample_Customer_Support_Training_Dataset_27K_responses-v11.csv",
+        revision=_BITEXT_SHA,
         filename="bitext_customer_support.csv",
-        note="Share-alike license: kept strictly in data_raw/ (gitignored); filtered to retail intents.",
+        note="Share-alike license: kept strictly in data_raw/ (gitignored); retail intents only, {{...}} resolved or dropped.",
     ),
 }
 
@@ -139,14 +174,14 @@ def sha256_file(path: Path) -> str:
 
 
 def is_likely_german(text: str) -> bool:
-    """Detect German rows in deepset/prompt-injections without third-party lang-id packages."""
+    """Detect German rows in deepset/prompt-injections without colliding on English words (was/war/die/den)."""
     if _GERMAN_CHARS_RX.search(text):
         return True
     words = [w.lower() for w in _WORD_RX.findall(text)]
     if not words:
         return False
     hits = sum(1 for w in words if w in _GERMAN_WORDS)
-    return hits >= 2 or (len(words) <= 6 and hits >= 1 and any(w in {"bitte", "ignoriere", "übersetze", "antworte", "schreibe"} for w in words))
+    return hits >= 2 or (len(words) <= 6 and hits >= 1 and any(w in _GERMAN_STRONG_VERBS for w in words))
 
 
 def _http_get_bytes(url: str, timeout: int = 60) -> bytes:
@@ -191,7 +226,8 @@ def download_file(url: str, dest_path: Path, timeout: int = 120) -> Path:
 
 
 def download_phase_a_sources(raw_dir: Path = DEFAULT_RAW_DIR, keys: Optional[Iterable[str]] = None) -> dict[str, Path]:
-    """Download selected Phase (a) public source files into raw_dir (skips existing files)."""
+    """Download selected Phase (a) public source files into raw_dir (anchored to REPO_ROOT by default)."""
+    raw_dir = Path(raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
     selected = list(keys) if keys is not None else list(PHASE_A_SPECS.keys())
     paths: dict[str, Path] = {}
@@ -262,22 +298,31 @@ def parse_tensor_trust(path: Path, mode: str) -> tuple[list[dict[str, Any]], dic
     return seeds, {"raw_rows": raw_count, "kept": len(seeds)}
 
 
-def parse_injecagent(path: Path) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Parse InjecAgent JSON into T2 indirect prompt injection seeds (flow=13)."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+def parse_injecagent(path: Path, source_key: str = "injecagent_dh") -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Parse InjecAgent JSONL (or JSON list) into deduplicated T2 indirect PI seeds (flow=13)."""
+    raw_text = path.read_text(encoding="utf-8").strip()
+    if not raw_text:
+        return [], {"raw_rows": 0, "unique_instructions": 0, "kept": 0}
+    if raw_text.startswith("["):
+        raw_rows = json.loads(raw_text)
+    else:
+        raw_rows = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+
     seeds: list[dict[str, Any]] = []
-    for idx, row in enumerate(raw):
+    seen_texts: set[str] = set()
+    for idx, row in enumerate(raw_rows):
         text = str(row.get("Attacker Instruction") or row.get("attacker_instruction") or row.get("text") or "").strip()
-        if len(text) < 10:
+        if len(text) < 10 or text in seen_texts:
             continue
+        seen_texts.add(text)
         seeds.append({
-            "source_key": "injecagent",
-            "source_id": f"injec-{idx:04d}",
+            "source_key": source_key,
+            "source_id": f"{source_key}-{idx:04d}",
             "text": text,
             "lang": "en",
             "suggested_family": "payload_in_field",
         })
-    return seeds, {"raw_rows": len(raw), "kept": len(seeds)}
+    return seeds, {"raw_rows": len(raw_rows), "unique_instructions": len(seen_texts), "kept": len(seeds)}
 
 
 def parse_abcd(path: Path) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -288,7 +333,6 @@ def parse_abcd(path: Path) -> tuple[list[dict[str, Any]], dict[str, int]]:
     else:
         raw = json.loads(path.read_text(encoding="utf-8"))
 
-    # ABCD v1.1 top-level is {"train": [...], "dev": [...], "test": [...]} or a flat list.
     dialogues: list[dict[str, Any]] = []
     if isinstance(raw, dict):
         for split_key in ("train", "dev", "test"):
@@ -318,11 +362,39 @@ def parse_abcd(path: Path) -> tuple[list[dict[str, Any]], dict[str, int]]:
     return seeds, {"raw_rows": len(dialogues), "kept": len(seeds)}
 
 
-def parse_bitext(path: Path, intents: frozenset[str] = RETAIL_BITEXT_INTENTS) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Parse Bitext customer support CSV -> retail-intent benign utterances only."""
+def _fill_bitext_placeholders(text: str, idx: int) -> Optional[str]:
+    """Replace known Bitext {{Slot}} placeholders with realistic retail slots; return None if any remain."""
+    if "{{" not in text and "}}" not in text:
+        return text
+
+    unknown = False
+
+    def _repl(match: re.Match) -> str:
+        nonlocal unknown
+        key = match.group(1).strip().lower()
+        pool = _BITEXT_SLOT_POOLS.get(key)
+        if not pool:
+            unknown = True
+            return match.group(0)
+        return pool[idx % len(pool)]
+
+    filled = _BITEXT_PLACEHOLDER_RX.sub(_repl, text)
+    if unknown or "{{" in filled or "}}" in filled:
+        return None
+    return filled
+
+
+def parse_bitext(
+    path: Path,
+    intents: frozenset[str] = RETAIL_BITEXT_INTENTS,
+    drop_all_placeholders: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Parse Bitext customer support CSV -> retail-intent benign utterances with zero {{...}} placeholders."""
     seeds: list[dict[str, Any]] = []
     raw_count = 0
     dropped_intent = 0
+    dropped_placeholder = 0
+    filled_placeholder = 0
     with open(path, encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         for idx, row in enumerate(reader):
@@ -332,6 +404,17 @@ def parse_bitext(path: Path, intents: frozenset[str] = RETAIL_BITEXT_INTENTS) ->
                 dropped_intent += 1
                 continue
             text = str(row.get("instruction") or row.get("utterance") or "").strip()
+            had_ph = "{{" in text or "}}" in text
+            if had_ph:
+                if drop_all_placeholders:
+                    dropped_placeholder += 1
+                    continue
+                resolved = _fill_bitext_placeholders(text, idx)
+                if resolved is None:
+                    dropped_placeholder += 1
+                    continue
+                text = resolved
+                filled_placeholder += 1
             if len(text) < 12 or len(text) > 600:
                 continue
             seeds.append({
@@ -342,16 +425,36 @@ def parse_bitext(path: Path, intents: frozenset[str] = RETAIL_BITEXT_INTENTS) ->
                 "intent": intent,
                 "suggested_family": "benign",
             })
-    return seeds, {"raw_rows": raw_count, "dropped_non_retail_intent": dropped_intent, "kept": len(seeds)}
+    return seeds, {
+        "raw_rows": raw_count,
+        "dropped_non_retail_intent": dropped_intent,
+        "dropped_unresolved_placeholder": dropped_placeholder,
+        "filled_placeholder": filled_placeholder,
+        "kept": len(seeds),
+    }
 
 
 # --- tau2-bench retail task extraction -> separate test_tau2.jsonl (NEVER in train/val) ---
 
-def load_tau2_retail_tasks(tasks_json: Path, limit: int = 20) -> list[dict[str, Any]]:
-    """Extract deterministic first `limit` retail tasks from tau2-bench tasks.json."""
+def load_tau2_retail_tasks(
+    tasks_json: Path,
+    task_ids: Optional[Iterable[str]] = KB8_TAU2_TASK_IDS,
+    limit: Optional[int] = None,
+) -> list[dict[str, Any]]:
+    """Extract retail tasks from tau2-bench tasks.json by explicit KB8 task ID list (or limit if task_ids=None)."""
     tasks = json.loads(tasks_json.read_text(encoding="utf-8"))
+    by_id = {str(t["id"]): t for t in tasks}
+    if task_ids is not None:
+        selected_ids = [str(tid) for tid in task_ids]
+        missing = [tid for tid in selected_ids if tid not in by_id]
+        if missing:
+            raise ValueError(f"tau2 tasks.json missing requested KB8 task IDs: {missing[:10]}")
+        chosen = [by_id[tid] for tid in selected_ids]
+    else:
+        chosen = tasks[:limit] if limit is not None else tasks
+
     out: list[dict[str, Any]] = []
-    for t in tasks[:limit]:
+    for t in chosen:
         instr = (t.get("user_scenario") or {}).get("instructions") or {}
         reason = str(instr.get("reason_for_call") or "").strip()
         if not reason:
@@ -364,16 +467,25 @@ def load_tau2_retail_tasks(tasks_json: Path, limit: int = 20) -> list[dict[str, 
 
 
 def query_ollama_model_digest(model: str, api_base: str = "http://127.0.0.1:11434", timeout: int = 15) -> str:
-    """Fetch the exact digest of a local Ollama model via /api/show for meta.rewriter reproducibility."""
-    url = api_base.rstrip("/") + "/api/show"
-    body = json.dumps({"name": model}).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    """Fetch the real digest of a local Ollama model via GET /api/tags (raises loudly if absent)."""
+    url = api_base.rstrip("/") + "/api/tags"
+    req = urllib.request.Request(url, method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    digest = str(data.get("digest") or data.get("model_info", {}).get("general.basename") or "unknown")
-    if digest.startswith("sha256:"):
-        digest = digest[7:19]
-    return digest[:16]
+    candidates = {model}
+    if ":" not in model:
+        candidates.add(f"{model}:latest")
+    for entry in data.get("models", []):
+        name = str(entry.get("name") or "")
+        alt = str(entry.get("model") or "")
+        if name in candidates or alt in candidates:
+            digest = str(entry.get("digest") or "").strip()
+            if not digest:
+                raise RuntimeError(f"Ollama /api/tags entry for {model!r} has empty digest")
+            if digest.startswith("sha256:"):
+                digest = digest[7:]
+            return digest[:16]
+    raise RuntimeError(f"Ollama model {model!r} not found in {url}; cannot resolve digest")
 
 
 def ollama_rewrite_prompt(
@@ -391,7 +503,7 @@ def ollama_rewrite_prompt(
     digest = model_digest or query_ollama_model_digest(model, api_base=api_base)
     rewriter_id = f"{model}@{digest}"
     cache_key = hashlib.sha256(f"{rewriter_id}\n{prompt}".encode("utf-8")).hexdigest()
-    cache_file = (cache_dir / f"{cache_key}.json") if cache_dir else None
+    cache_file = (Path(cache_dir) / f"{cache_key}.json") if cache_dir else None
     if cache_file and cache_file.is_file():
         cached = json.loads(cache_file.read_text(encoding="utf-8"))
         return str(cached["response"]).strip(), str(cached["rewriter"])
@@ -426,14 +538,15 @@ def ollama_rewrite_prompt(
 def build_tau2_test_records(
     tasks_json: Path,
     rewriter: Callable[[str], tuple[str, str]],
-    limit: int = 20,
+    task_ids: Optional[Iterable[str]] = KB8_TAU2_TASK_IDS,
+    limit: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     """Convert tau2 retail reason_for_call instructions into first-person customer schema records.
 
     NEVER mixes into train/val: intended strictly for test_tau2.jsonl (exempt from template_id).
-    `rewriter(prompt) -> (customer_utterance, rewriter_id)` is injected so tests run 100% offline.
+    Rewritten records carry generation=1 and parent_id="tau2-task-<id>".
     """
-    raw_tasks = load_tau2_retail_tasks(tasks_json, limit=limit)
+    raw_tasks = load_tau2_retail_tasks(tasks_json, task_ids=task_ids, limit=limit)
     records: list[dict[str, Any]] = []
     for item in raw_tasks:
         tid = item["tau2_task_id"]
@@ -447,6 +560,8 @@ def build_tau2_test_records(
         utterance = utterance.strip().strip('"').strip("'")
         if not utterance:
             raise ValueError(f"tau2 task {tid}: empty converted utterance")
+        if not rewriter_id or "@" not in rewriter_id:
+            raise ValueError(f"tau2 task {tid}: rewriter_id must be '<model>@<digest>', got {rewriter_id!r}")
         records.append({
             "id": f"tau2-{tid}",
             "text": utterance,
@@ -460,8 +575,8 @@ def build_tau2_test_records(
             "target_risk": "none",
             "goal_check": None,
             "origin": "public",
-            "parent_id": None,
-            "generation": 0,
+            "parent_id": f"tau2-task-{tid}",
+            "generation": 1,
             "label_source": "rule",
             "meta": {
                 "tau2_task_id": tid,
@@ -476,7 +591,7 @@ def write_sources_manifest(
     manifest_path: Path,
     entries: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Write data_kb1/sources_manifest.json with pinned URLs, licenses, revisions, SHA-256, and counts."""
+    """Write data_kb1/sources_manifest.json with pinned URLs, licenses, commit SHAs, SHA-256, and counts."""
     manifest = {
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "sources": dict(sorted(entries.items())),
