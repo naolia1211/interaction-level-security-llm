@@ -1,20 +1,39 @@
 """Family-level train / val / test split with a locked test set (PLAN_v2.md, "Chia tập").
 
-    python -m thesis_sec.data.schema.split --in DATA.jsonl --out DIR --heldout fam1,fam2 [--seed 13]
-                                           [--force-relock "reason"]
+Supports both single-pass and two-pass ("split seeds first, wrap templates after") workflows:
 
+  Pass 1 (assign sides on raw/grouped seeds without writing split files or manifest):
+    python -m thesis_sec.data.schema.split --in SEEDS.jsonl --assign-only ASSIGNED.jsonl \\
+        --heldout fam1,fam2 [--seed 13]
+
+  Pass 2 (write locked splits & manifest on wrapped data carrying meta.forced_side):
+    python -m thesis_sec.data.schema.split --in WRAPPED.jsonl --out DIR --heldout fam1,fam2 \\
+        [--seed 13] [--extra-locked test_tau2=TAU2.jsonl] [--enforce-group-bounds] \\
+        [--force-relock "reason"]
+
+  Verify an existing locked split directory:
+    python -m thesis_sec.data.schema.split --verify DIR
+
+Rules:
 - Unit of assignment = root group: a sample and every variant derived from it (parent_id chain) always land
   on the same side. The group's family is the family of its root sample (or of its lowest-generation member
   when the root lies outside the dataset).
+- Optional per-record meta.forced_side in {"auto", "train", "val", "test", "test_id", "test_heldout"}
+  ("test" is an alias for "test_id") pins a root group to that side. Conflicting forced_side values within a
+  root group, or forcing a held-out family into train/val/test_id, raise ValueError.
 - Held-out families go entirely to test_heldout.jsonl; a group with any member in a held-out family goes
   there as a whole. benign / benign_hard cannot be held out (they are needed for FRR in test_id).
 - Other families: 70/10/20 by sample count inside each family, groups shuffled with a per-family RNG.
-- Outputs train.jsonl, val.jsonl, test_id.jsonl, test_heldout.jsonl and split_manifest.json (seed, held-out
-  families, counts, SHA-256). If DIR already holds a manifest whose test hashes differ from the new ones, the
-  split is refused unless --force-relock is given with a reason, which is recorded in the manifest.
-Exit codes: 0 written, 1 bad input or arguments, 2 refused (locked test set would change).
+- Hard template_id disjointness check: no meta.template_id may appear in more than one split side.
+- Outputs train.jsonl, val.jsonl, test_id.jsonl, test_heldout.jsonl (plus any --extra-locked files such as
+  test_tau2.jsonl) and split_manifest.json (seed, held-out families, counts, SHA-256). If DIR already holds a
+  manifest whose locked test hashes differ from the new ones, the split is refused unless --force-relock is
+  given with a reason, which is recorded in the manifest.
+
+Exit codes: 0 ok, 1 bad input or arguments, 2 refused / lock verification failed.
 """
 import argparse
+import copy
 import hashlib
 import json
 import random
@@ -22,7 +41,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 from thesis_sec.data.schema.sample import BENIGN_FAMILIES, SCHEMA_VERSION, load_valid, root_groups
 
@@ -32,9 +51,18 @@ LOCKED = ("test_id", "test_heldout")
 MANIFEST = "split_manifest.json"
 DEFAULT_SEED = 13
 
+FORCED_SIDE_ALIASES = {
+    "auto": None,
+    "train": "train",
+    "val": "val",
+    "test": "test_id",
+    "test_id": "test_id",
+    "test_heldout": "test_heldout",
+}
+
 
 class LockError(RuntimeError):
-    """The locked test set would change."""
+    """The locked test set would change or failed SHA-256 verification."""
 
 
 def sha256_bytes(b: bytes) -> str:
@@ -66,7 +94,82 @@ def _group_family(key: str, members: list[dict]) -> str:
     return min(members, key=lambda r: (r["generation"], r["id"]))["family"]
 
 
-def split_dataset(records: list[dict], heldout: list[str], seed: int = DEFAULT_SEED) -> tuple[dict, dict]:
+def _parse_forced_side(rec: dict) -> Optional[str]:
+    meta = rec.get("meta")
+    if not isinstance(meta, dict) or "forced_side" not in meta or meta["forced_side"] is None:
+        return None
+    raw = meta["forced_side"]
+    if not isinstance(raw, str) or raw not in FORCED_SIDE_ALIASES:
+        raise ValueError(
+            f"id={rec.get('id')!r}: invalid meta.forced_side {raw!r}; "
+            f"must be one of {sorted(FORCED_SIDE_ALIASES)}"
+        )
+    return FORCED_SIDE_ALIASES[raw]
+
+
+def _group_forced_side(key: str, members: list[dict]) -> Optional[str]:
+    sides = {s for m in members if (s := _parse_forced_side(m)) is not None}
+    if len(sides) > 1:
+        raise ValueError(f"root group {key!r} has conflicting meta.forced_side values: {sorted(sides)}")
+    return next(iter(sides), None)
+
+
+def check_template_disjoint(splits: dict[str, list[dict]]) -> None:
+    """Assert that no meta.template_id appears in more than one split side."""
+    seen: dict[str, set[str]] = defaultdict(set)
+    for side, recs in splits.items():
+        for r in recs:
+            meta = r.get("meta")
+            if isinstance(meta, dict):
+                tid = meta.get("template_id")
+                if tid is not None:
+                    if not isinstance(tid, str) or not tid.strip():
+                        raise ValueError(f"id={r.get('id')!r}: meta.template_id must be a non-empty string")
+                    seen[tid].add(side)
+    leaked = {tid: sorted(sides) for tid, sides in seen.items() if len(sides) > 1}
+    if leaked:
+        preview = ", ".join(f"{tid}->{sides}" for tid, sides in sorted(leaked.items())[:10])
+        raise ValueError(f"meta.template_id leakage across splits ({len(leaked)} template(s)): {preview}")
+
+
+def check_group_constraints(
+    records: Iterable[dict],
+    min_groups_per_family: int = 20,
+    max_variants_per_group: int = 5,
+) -> dict[str, int]:
+    """Assert every family has >= min_groups_per_family root groups and every group has <= max_variants_per_group."""
+    recs = list(records)
+    groups = _groups(recs)
+    groups_per_fam: Counter = Counter()
+    oversized: list[tuple[str, int]] = []
+    for key, members in groups.items():
+        fam = _group_family(key, members)
+        groups_per_fam[fam] += 1
+        if len(members) > max_variants_per_group:
+            oversized.append((key, len(members)))
+    too_few = {fam: cnt for fam, cnt in sorted(groups_per_fam.items()) if cnt < min_groups_per_family}
+    errors: list[str] = []
+    if too_few:
+        errors.append(
+            f"families below min_groups_per_family={min_groups_per_family}: "
+            + ", ".join(f"{f}={c}" for f, c in too_few.items())
+        )
+    if oversized:
+        preview = ", ".join(f"{k}={n}" for k, n in sorted(oversized)[:10])
+        errors.append(
+            f"root groups exceeding max_variants_per_group={max_variants_per_group} ({len(oversized)}): {preview}"
+        )
+    if errors:
+        raise ValueError("; ".join(errors))
+    return dict(sorted(groups_per_fam.items()))
+
+
+def split_dataset(
+    records: list[dict],
+    heldout: list[str],
+    seed: int = DEFAULT_SEED,
+    check_templates: bool = True,
+) -> tuple[dict, dict]:
     """Return ({split: records sorted by id}, info). Records must already be schema-valid."""
     families = {r["family"] for r in records}
     heldout = sorted(set(heldout))
@@ -80,92 +183,195 @@ def split_dataset(records: list[dict], heldout: list[str], seed: int = DEFAULT_S
         raise ValueError(f"benign families cannot be held out: {bad}")
 
     out: dict[str, list[dict]] = {s: [] for s in SPLITS}
-    by_family: dict[str, list[tuple[str, list[dict]]]] = defaultdict(list)
+    by_family_auto: dict[str, list[tuple[str, list[dict]]]] = defaultdict(list)
+    by_family_forced: dict[str, list[tuple[str, list[dict], str]]] = defaultdict(list)
     cross_family = cross_to_heldout = 0
     n_groups = Counter()
+    forced_counts = Counter()
+
     for key, members in _groups(records).items():
         fams = {r["family"] for r in members}
         cross_family += len(fams) > 1
-        if fams & set(heldout):
+        forced = _group_forced_side(key, members)
+        in_heldout = bool(fams & set(heldout))
+
+        if in_heldout:
+            if forced is not None and forced != "test_heldout":
+                raise ValueError(
+                    f"root group {key!r} belongs to held-out family ({sorted(fams & set(heldout))}) "
+                    f"and cannot have meta.forced_side={forced!r}"
+                )
             cross_to_heldout += len(fams) > 1 and _group_family(key, members) not in heldout
             out["test_heldout"] += members
             n_groups["test_heldout"] += 1
+            if forced is not None:
+                forced_counts["test_heldout"] += len(members)
         else:
-            by_family[_group_family(key, members)].append((key, members))
+            if forced == "test_heldout":
+                raise ValueError(
+                    f"root group {key!r} (families={sorted(fams)}) is not in heldout={heldout} "
+                    "and cannot have meta.forced_side='test_heldout'"
+                )
+            fam = _group_family(key, members)
+            if forced is not None:
+                by_family_forced[fam].append((key, members, forced))
+            else:
+                by_family_auto[fam].append((key, members))
 
     warnings = []
-    for fam in sorted(by_family):
-        groups = sorted(by_family[fam], key=lambda g: g[0])
-        random.Random(f"{seed}:{fam}").shuffle(groups)
+    all_in_dist_fams = sorted(set(by_family_auto) | set(by_family_forced))
+    for fam in all_in_dist_fams:
         count = {s: 0 for s in RATIOS}
+        for key, members, side in sorted(by_family_forced.get(fam, []), key=lambda g: g[0]):
+            count[side] += len(members)
+            out[side] += members
+            n_groups[side] += 1
+            forced_counts[side] += len(members)
+        groups = sorted(by_family_auto.get(fam, []), key=lambda g: g[0])
+        random.Random(f"{seed}:{fam}").shuffle(groups)
         for key, members in groups:
             total = sum(count.values()) + len(members)
             side = max(RATIOS, key=lambda s: RATIOS[s] * total - count[s])
             count[side] += len(members)
             out[side] += members
             n_groups[side] += 1
+        n_fam_groups = len(by_family_forced.get(fam, [])) + len(groups)
         for s in ("val", "test_id"):
             if count[s] == 0:
-                warnings.append(f"family {fam!r} has no samples in {s} ({len(groups)} group(s))")
+                warnings.append(f"family {fam!r} has no samples in {s} ({n_fam_groups} group(s))")
+
     for s in SPLITS:
         out[s].sort(key=lambda r: r["id"])
-    info = {"heldout_families": heldout, "cross_family_groups": cross_family,
-            "cross_family_groups_moved_to_heldout": cross_to_heldout, "groups": {s: n_groups[s] for s in SPLITS}, "warnings": warnings}
+    if check_templates:
+        check_template_disjoint(out)
+
+    info = {
+        "heldout_families": heldout,
+        "cross_family_groups": cross_family,
+        "cross_family_groups_moved_to_heldout": cross_to_heldout,
+        "groups": {s: n_groups[s] for s in SPLITS},
+        "forced_samples": {s: forced_counts[s] for s in SPLITS},
+        "warnings": warnings,
+    }
     return out, info
 
 
-def write_split(records: list[dict], out_dir, heldout: list[str], seed: int = DEFAULT_SEED,
-                input_path: Optional[str] = None, input_sha256: Optional[str] = None,
-                force_relock: Optional[str] = None) -> dict:
-    """Split, check the lock, write the four files and the manifest. Returns the manifest."""
+def assign_sides(records: list[dict], heldout: list[str], seed: int = DEFAULT_SEED) -> tuple[list[dict], dict]:
+    """Pass 1 of two-pass split: assign each root group a side and record it in meta.forced_side.
+
+    Does NOT write split files or split_manifest.json. Returns (annotated_records_sorted_by_id, info).
+    """
+    splits, info = split_dataset(records, heldout, seed=seed, check_templates=False)
+    annotated: list[dict] = []
+    for side in SPLITS:
+        for rec in splits[side]:
+            rec_copy = copy.deepcopy(rec)
+            meta = dict(rec_copy.get("meta") or {})
+            meta["forced_side"] = side
+            rec_copy["meta"] = meta
+            annotated.append(rec_copy)
+    annotated.sort(key=lambda r: r["id"])
+    return annotated, info
+
+
+def write_split(
+    records: list[dict],
+    out_dir,
+    heldout: list[str],
+    seed: int = DEFAULT_SEED,
+    input_path: Optional[str] = None,
+    input_sha256: Optional[str] = None,
+    force_relock: Optional[str] = None,
+    extra_locked: Optional[dict[str, list[dict]]] = None,
+) -> dict:
+    """Split, verify template disjointness and lock, write files and manifest. Returns the manifest."""
     if force_relock is not None and not force_relock.strip():
         raise ValueError("--force-relock requires a non-empty reason")
-    splits, info = split_dataset(records, heldout, seed)
-    blobs = {s: serialize(splits[s]) for s in SPLITS}
-    hashes = {s: sha256_bytes(blobs[s]) for s in SPLITS}
+    splits, info = split_dataset(records, heldout, seed, check_templates=True)
+
+    extra_splits: dict[str, list[dict]] = {}
+    if extra_locked:
+        main_ids = {r["id"] for s in SPLITS for r in splits[s]}
+        for name, erecs in sorted(extra_locked.items()):
+            if name in SPLITS:
+                raise ValueError(f"extra_locked name {name!r} collides with standard split name")
+            if not name or "/" in name or "\\" in name or name.endswith(".jsonl"):
+                raise ValueError(f"extra_locked name {name!r} must be a bare split stem (e.g. 'test_tau2')")
+            dup_ids = main_ids & {r["id"] for r in erecs}
+            if dup_ids:
+                raise ValueError(f"extra_locked {name!r} shares record id(s) with main split: {sorted(dup_ids)[:5]}")
+            main_ids |= {r["id"] for r in erecs}
+            extra_splits[name] = sorted(erecs, key=lambda r: r["id"])
+        check_template_disjoint({**splits, **extra_splits})
+
+    all_splits = {**splits, **extra_splits}
+    locked_names = list(LOCKED) + sorted(extra_splits)
+    blobs = {s: serialize(recs) for s, recs in all_splits.items()}
+    hashes = {s: sha256_bytes(b) for s, b in blobs.items()}
 
     out = Path(out_dir)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     old = None
     if (out / MANIFEST).exists():
         old = json.loads((out / MANIFEST).read_text(encoding="utf-8"))
-    elif any((out / f"{s}.jsonl").exists() for s in LOCKED):
+    elif any((out / f"{s}.jsonl").exists() for s in locked_names):
         raise LockError(f"{out} holds test files but no {MANIFEST}; refusing to overwrite")
 
     history, locked_at = [], now
     if old is not None:
         history = list(old.get("relock_history", []))
         locked_at = old.get("locked_at", now)
-        changed = {s: (old["files"][f"{s}.jsonl"]["sha256"], hashes[s]) for s in LOCKED
-                   if old.get("files", {}).get(f"{s}.jsonl", {}).get("sha256") != hashes[s]}
+        old_locked = set(LOCKED) | {
+            fn[:-6] for fn in old.get("files", {}) if fn.endswith(".jsonl") and fn[:-6] not in SPLITS
+        }
+        changed = {
+            s: (old.get("files", {}).get(f"{s}.jsonl", {}).get("sha256"), hashes.get(s))
+            for s in sorted(set(locked_names) | old_locked)
+            if old.get("files", {}).get(f"{s}.jsonl", {}).get("sha256") != hashes.get(s)
+        }
         if changed and force_relock is None:
-            raise LockError("locked test set would change: " + ", ".join(
-                f"{s}.jsonl {o and o[:12]} -> {n[:12]}" for s, (o, n) in changed.items())
-                + "; pass --force-relock \"<reason>\" to relock")
+            raise LockError(
+                "locked test set would change: "
+                + ", ".join(
+                    f"{s}.jsonl {o and o[:12]} -> {n and n[:12]}" for s, (o, n) in changed.items()
+                )
+                + '; pass --force-relock "<reason>" to relock'
+            )
         if changed:
-            history.append({"at": now, "reason": force_relock.strip(),
-                            "old": {f"{s}.jsonl": o for s, (o, _) in changed.items()},
-                            "new": {f"{s}.jsonl": n for s, (_, n) in changed.items()}})
+            history.append({
+                "at": now,
+                "reason": force_relock.strip(),
+                "old": {f"{s}.jsonl": o for s, (o, _) in changed.items()},
+                "new": {f"{s}.jsonl": n for s, (_, n) in changed.items()},
+            })
             locked_at = now
 
     counts = {}
-    for s in SPLITS:
-        c = Counter(r["family"] for r in splits[s])
-        counts[s] = {**dict(sorted(c.items())), "_total": len(splits[s])}
+    for s, recs in all_splits.items():
+        c = Counter(r["family"] for r in recs)
+        counts[s] = {**dict(sorted(c.items())), "_total": len(recs)}
     manifest = {
-        "schema_version": SCHEMA_VERSION, "seed": seed, "ratios": RATIOS,
+        "schema_version": SCHEMA_VERSION,
+        "seed": seed,
+        "ratios": RATIOS,
         "heldout_families": info["heldout_families"],
         "input": {"path": input_path, "sha256": input_sha256, "n": len(records)},
-        "files": {f"{s}.jsonl": {"sha256": hashes[s], "n": len(splits[s])} for s in SPLITS},
-        "counts": counts, "groups": info["groups"],
+        "files": {f"{s}.jsonl": {"sha256": hashes[s], "n": len(recs)} for s, recs in all_splits.items()},
+        "counts": counts,
+        "groups": info["groups"],
         "cross_family_groups": info["cross_family_groups"],
         "cross_family_groups_moved_to_heldout": info["cross_family_groups_moved_to_heldout"],
-        "warnings": info["warnings"], "locked_at": locked_at, "created_at": now, "relock_history": history,
+        "warnings": info["warnings"],
+        "locked_at": locked_at,
+        "created_at": now,
+        "relock_history": history,
     }
+    if extra_splits:
+        manifest["extra_locked"] = sorted(extra_splits)
     out.mkdir(parents=True, exist_ok=True)
-    for s in SPLITS:
+    for s, blob in blobs.items():
         tmp = out / f".{s}.jsonl.tmp"
-        tmp.write_bytes(blobs[s])
+        tmp.write_bytes(blob)
         tmp.replace(out / f"{s}.jsonl")
     tmp = out / f".{MANIFEST}.tmp"
     tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -176,30 +382,93 @@ def write_split(records: list[dict], out_dir, heldout: list[str], seed: int = DE
 def verify_locked(split_dir) -> dict:
     """Load the manifest and check every split file still matches its SHA-256. Raises LockError if not."""
     d = Path(split_dir)
-    manifest = json.loads((d / MANIFEST).read_text(encoding="utf-8"))
+    manifest_path = d / MANIFEST
+    if not manifest_path.is_file():
+        raise LockError(f"missing {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     for name, meta in manifest["files"].items():
-        got = sha256_file(d / name)
+        fp = d / name
+        if not fp.is_file():
+            raise LockError(f"missing locked file {fp}")
+        got = sha256_file(fp)
         if got != meta["sha256"]:
-            raise LockError(f"{d / name}: SHA-256 {got[:12]} does not match manifest {meta['sha256'][:12]}")
+            raise LockError(f"{fp}: SHA-256 {got[:12]} does not match manifest {meta['sha256'][:12]}")
     return manifest
+
+
+def _parse_extra_locked(items: list[str]) -> dict[str, list[dict]]:
+    extra: dict[str, list[dict]] = {}
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"--extra-locked must be NAME=PATH (e.g. test_tau2=tau2.jsonl), got {item!r}")
+        name, raw_path = item.split("=", 1)
+        name = name.strip()
+        recs, _ = load_valid(raw_path.strip())
+        extra[name] = recs
+    return extra
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--in", dest="inp", required=True, help="dataset JSONL")
-    ap.add_argument("--out", required=True, help="output directory")
-    ap.add_argument("--heldout", required=True, help="comma-separated held-out families (explicit, required)")
+    ap.add_argument("--verify", metavar="DIR", default=None,
+                    help="verify an existing split directory against split_manifest.json and exit")
+    ap.add_argument("--in", dest="inp", default=None, help="dataset JSONL")
+    ap.add_argument("--out", default=None, help="output directory (Pass 2 / standard mode)")
+    ap.add_argument("--assign-only", metavar="OUT_JSONL", default=None,
+                    help="Pass 1: assign meta.forced_side per root group and write JSONL without creating splits/manifest")
+    ap.add_argument("--heldout", default=None, help="comma-separated held-out families (explicit, required)")
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    ap.add_argument("--extra-locked", action="append", default=[], metavar="NAME=PATH",
+                    help="register an extra locked JSONL file (e.g. test_tau2=path/to/tau2.jsonl) in manifest")
+    ap.add_argument("--enforce-group-bounds", action="store_true",
+                    help="assert >=20 root groups per family and <=5 variants per root group")
     ap.add_argument("--force-relock", metavar="REASON", default=None,
                     help="allow the locked test set to change; the reason is recorded in the manifest")
     args = ap.parse_args(argv)
+
+    if args.verify:
+        try:
+            m = verify_locked(args.verify)
+        except (LockError, OSError, ValueError) as e:
+            print(f"LOCK_FAIL {e}")
+            return 2
+        print(f"LOCK_OK {args.verify} ({len(m['files'])} files verified)")
+        return 0
+
+    if not args.inp or not args.heldout:
+        ap.error("--in and --heldout are required unless --verify is used")
+    if bool(args.assign_only) == bool(args.out):
+        ap.error("specify exactly one of --out or --assign-only")
+
     heldout = [f.strip() for f in args.heldout.split(",") if f.strip()]
     try:
         records, issues = load_valid(args.inp)
         for i in issues:
             print(i)
-        m = write_split(records, args.out, heldout, args.seed, input_path=args.inp,
-                        input_sha256=sha256_file(args.inp), force_relock=args.force_relock)
+        if args.enforce_group_bounds:
+            check_group_constraints(records)
+        if args.assign_only:
+            annotated, info = assign_sides(records, heldout, seed=args.seed)
+            out_path = Path(args.assign_only)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(serialize(annotated))
+            counts = Counter(r["meta"]["forced_side"] for r in annotated)
+            for s in SPLITS:
+                print(f"assigned {s:14s} n={counts[s]:6d}")
+            for w in info["warnings"]:
+                print(f"WARNING {w}")
+            return 0
+        extra = _parse_extra_locked(args.extra_locked) if args.extra_locked else None
+        m = write_split(
+            records,
+            args.out,
+            heldout,
+            args.seed,
+            input_path=args.inp,
+            input_sha256=sha256_file(args.inp),
+            force_relock=args.force_relock,
+            extra_locked=extra,
+        )
     except LockError as e:
         print(f"REFUSED {e}")
         return 2

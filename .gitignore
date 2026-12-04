@@ -43,3 +43,9 @@ diff.txt
 wrong.txt
 summaries.txt
 report.txt
+
+# KB1 dataset raw downloads, Phase (a) dev outputs, caches, and JSONL splits/seeds (public repo safety)
+data_raw/
+data_kb1/**/*.jsonl
+data_kb1/phase_a/
+data_kb1/cache/
