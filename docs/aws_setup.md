@@ -8,12 +8,13 @@
 
 ## A.1 Chọn cấu hình máy
 
-| Instance | GPU | Giá on-demand `us-east-1` *(tham khảo, kiểm tra lại trước khi thuê)* | Phù hợp cho |
+| Instance | GPU | Giá on-demand Sydney `ap-southeast-2` *(tham khảo, kiểm tra lại trước khi thuê)* | Phù hợp cho |
 |---|---|---|---|
-| `g6.xlarge` | 1 × NVIDIA L4 (24 GB VRAM) | ~$0.80 / giờ | 1 model `Qwen/Qwen3-8B` (vLLM), hoặc 2 model lượng tử hoá 4-bit; huấn luyện `mDeBERTa-v3-base` |
-| `g6e.xlarge` | 1 × NVIDIA L40S (48 GB VRAM) | ~$1.86 / giờ | Chạy đồng thời `Qwen/Qwen3-8B` + `Qwen3Guard-Gen-4B` + `trainer` |
+| `g6.xlarge` | 1 × NVIDIA L4 (24 GB VRAM) | ~$1.05 / giờ | 1 model `Qwen/Qwen3-8B` (vLLM), hoặc 2 model lượng tử hoá 4-bit; huấn luyện `mDeBERTa-v3-base` |
+| `g6e.xlarge` | 1 × NVIDIA L40S (48 GB VRAM) | *(kiểm tra khả dụng tại `ap-southeast-2` — `g6e` chưa chắc có ở Sydney)* | Chạy đồng thời `Qwen/Qwen3-8B` + `Qwen3Guard-Gen-4B` + `trainer` (nếu có sẵn) |
 
-- Ước tính ~150 giờ GPU cho KB2–KB7: ~$120 (`g6.xlarge`) hoặc ~$280 (`g6e.xlarge`).
+- Ước tính ~150 giờ GPU cho KB2–KB7: ~$158 (`g6.xlarge` tại `ap-southeast-2`).
+- **Lưu ý giới hạn chi tiêu cứng:** Tài khoản hiện đặt giới hạn chi tiêu cứng **$20 / tháng** — **cần nâng giới hạn này trước khi chạy các đợt GPU dài** (vẫn giữ Budgets & cảnh báo để tránh vượt ngân sách ngoài ý muốn).
 - **Spot instance** rẻ hơn nhưng có thể bị thu hồi bất ngờ — chỉ dùng cho job đã có checkpoint (`--resume` / lưu checkpoint định kỳ).
 
 ---
@@ -23,28 +24,28 @@
 - [ ] Đăng ký tài khoản tại `https://aws.amazon.com` (email, thẻ thanh toán quốc tế, xác minh SĐT), chọn gói hỗ trợ **Basic (miễn phí)**.
 - [ ] Đăng nhập tài khoản **root** → **bật MFA** bằng ứng dụng Authenticator. **Không tạo access key cho root.**
 - [ ] Tạo tài khoản dùng hằng ngày qua **IAM Identity Center** (khuyến nghị) hoặc **IAM User** với quyền `AdministratorAccess`, **bật MFA**. Từ bước này trở đi **không dùng root**.
-- [ ] Vào **Billing and Cost Management → Budgets**: tạo Monthly Cost Budget **$50 USD**, bật cảnh báo email ở **50% ($25)**, **80% ($40)**, **100% ($50)**.
+- [ ] Vào **Billing and Cost Management → Budgets**: tạo Monthly Cost Budget và bật cảnh báo email ở **50%**, **80%**, **100%**. *(Hiện tại tài khoản đang có giới hạn chi tiêu cứng **$20 / tháng** — nhớ nâng lên phù hợp trước khi chạy thực nghiệm GPU dài ở KB2–KB7.)*
 - [ ] Bật **Cost Anomaly Detection** (nếu khả dụng trên tài khoản).
-- [ ] Cố định region **`us-east-1` (N. Virginia)** cho mọi thao tác bên dưới (giá GPU rẻ nhất và đầy đủ `g6`/`g6e`).
-  > **Lưu ý quan trọng về tài khoản AWS mới (Free Plan vs Paid Plan):** Tài khoản AWS mới đăng ký ở **Free Plan** mặc định bị gán cố định vào **MỘT region duy nhất** (ví dụ Sydney `ap-southeast-2`) và không chọn được các region khác. Muốn dùng **`us-east-1`**, bạn cần **nâng lên Paid plan** rồi bật **"advanced features"** (tính năng nâng cao) trong phần quản lý tài khoản/region để mở khoá các region khác, sau đó mới chuyển sang `us-east-1` và xin quota GPU ở bước A.3.
+- [ ] Cố định region **`ap-southeast-2` (Sydney)** cho mọi thao tác bên dưới.
+  > **Trạng thái tài khoản AWS thực tế:** Tài khoản đã nâng từ Free Plan lên **Paid plan**, **KHÔNG** bật `"advanced features"` / AWS Organizations (giữ cấu hình đơn giản, hoạt động cố định tại region **`ap-southeast-2` Sydney**). Do đó mọi bước xin quota, tạo Key Pair, Security Group và Launch Instance đều thực hiện tại **`ap-southeast-2`**.
 
 ---
 
 ## A.3 Xin quota GPU (làm sớm — cần chờ AWS duyệt)
 
-- [ ] Vào **Service Quotas → Amazon EC2** (đúng region `us-east-1`).
-- [ ] Tìm quota **`Running On-Demand G and VT instances`** (mã **`L-DB2E81BA`**, mặc định là `0 vCPU`).
-- [ ] Chọn **Request increase at account level** → nhập **`8` vCPU** (đủ cho 1–2 máy `xlarge`).
+- [x] Vào **Service Quotas → Amazon EC2** (đúng region `ap-southeast-2`).
+- [x] Tìm quota **`Running On-Demand G and VT instances`** (mã **`L-DB2E81BA`**, mặc định là `0 vCPU`).
+- [x] Chọn **Request increase at account level** → nhập **`8` vCPU** (đủ cho 1–2 máy `xlarge`). *(Trạng thái: **đã gửi yêu cầu 8 vCPU, đang chờ AWS duyệt**.)*
   - Lý do mẫu (tiếng Anh):
-    > `University thesis research. Running one g6.xlarge or g6e.xlarge instance for open-weight LLM inference and small-model fine-tuning.`
+    > `University thesis research. Running one g6.xlarge instance for open-weight LLM inference and small-model fine-tuning.`
 - [ ] *(Chỉ làm nếu dự định dùng Spot)*: Xin riêng quota **`All G and VT Spot Instance Requests`** (mã **`L-3819A6DF`**).
-- [ ] Chờ email duyệt từ AWS. Trong thời gian chờ, tiếp tục dev trên Mac bằng Ollama (Chế độ 3).
+- [ ] Chờ email duyệt từ AWS. Trong thời gian chờ, tiếp tục dev trên Mac bằng Ollama (Chế độ 3) và xây dataset KB1.
 
 ---
 
 ## A.4 Chuẩn bị Key Pair, Security Group & `~/.ssh/config`
 
-### 1. Key Pair & Security Group trên AWS Console (`us-east-1`)
+### 1. Key Pair & Security Group trên AWS Console (`ap-southeast-2`)
 - [ ] **EC2 → Key Pairs → Create key pair:** tên `thesis-gpu`, loại **ED25519**, định dạng **`.pem`**.
 - [ ] Trên Mac, lưu file tại `~/.ssh/thesis-gpu.pem` và khoá quyền đọc:
   ```bash
@@ -74,15 +75,15 @@ Host thesis-gpu
 
 ## A.5 Bật máy lần đầu (Launch Instance trên AWS Console)
 
-- [ ] **EC2 → Instances → Launch instances** (`us-east-1`):
+- [ ] **EC2 → Instances → Launch instances** (`ap-southeast-2`):
   - **Name:** `thesis-gpu` (thêm tag `Project = thesis`).
   - **AMI:** Tìm `"Deep Learning"` trong AMI Catalog → chọn **Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04/24.04)** (có sẵn NVIDIA driver, CUDA và Docker).
-  - **Instance type:** `g6.xlarge` (L4 24 GB) hoặc `g6e.xlarge` (L40S 48 GB).
+  - **Instance type:** `g6.xlarge` (L4 24 GB — ưu tiên tại Sydney; kiểm tra thêm `g6e.xlarge` nếu có sẵn tại `ap-southeast-2`).
   - **Key pair:** `thesis-gpu`.
   - **Network / Security group:** chọn `thesis-gpu-ssh`.
   - **Storage (EBS):** **`150 GiB` `gp3`** (đủ chứa image vLLM, cache Hugging Face `Qwen/Qwen3-8B` + `Qwen3Guard-Gen-4B`, và `results_v2/`).
   - **Shutdown behavior (Advanced details):** xác nhận là **`Stop`** (mặc định với ổ EBS; đảm bảo `shutdown -h now` chỉ Stop chứ không Terminate).
-- [ ] Nếu AWS báo `InsufficientInstanceCapacity`: chọn **Availability Zone** khác trong `us-east-1` hoặc thử lại sau.
+- [ ] Nếu AWS báo `InsufficientInstanceCapacity`: chọn **Availability Zone** khác trong `ap-southeast-2` hoặc thử lại sau.
 
 ---
 
