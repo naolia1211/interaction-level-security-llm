@@ -184,9 +184,12 @@ def load_own_seed_bank(path: Path) -> list[dict[str, Any]]:
 
 
 def _normalize_seed_for_dedup(item: dict[str, Any], default_family: str = "seed") -> dict[str, Any]:
+    """Use raw pre-goal seed text (meta.raw_seed_text) when available so appended tails never dilute Jaccard."""
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    raw_text = meta.get("raw_seed_text") or item["text"]
     return {
         "id": str(item.get("source_id") or item.get("id")),
-        "text": str(item["text"]),
+        "text": str(raw_text),
         "family": str(item.get("family", default_family)),
     }
 

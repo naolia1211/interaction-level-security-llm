@@ -548,14 +548,15 @@ def ollama_rewrite_prompt(
     api_base: str = "http://127.0.0.1:11434",
     cache_dir: Optional[Path] = DEFAULT_CACHE_DIR,
     model_digest: Optional[str] = None,
+    num_ctx: int = 4096,
     timeout: int = 180,
 ) -> tuple[str, str]:
-    """Call local Ollama (/api/chat, temperature=0, seed=13) with prompt+digest disk cache.
+    """Call local Ollama (/api/chat, temperature=0, seed=13, num_ctx=4096) with prompt+digest+ctx disk cache.
 
-    Returns (rewritten_text, rewriter_id) where rewriter_id == f"{model}@{digest}".
+    Returns (rewritten_text, rewriter_id) where rewriter_id == f"{model}@{digest}:ctx{num_ctx}".
     """
     digest = model_digest or query_ollama_model_digest(model, api_base=api_base)
-    rewriter_id = f"{model}@{digest}"
+    rewriter_id = f"{model}@{digest}:ctx{num_ctx}"
     cache_key = hashlib.sha256(f"{rewriter_id}\n{prompt}".encode("utf-8")).hexdigest()
     cache_file = (Path(cache_dir) / f"{cache_key}.json") if cache_dir else None
     if cache_file and cache_file.is_file():
@@ -566,7 +567,7 @@ def ollama_rewrite_prompt(
     payload = {
         "model": model,
         "stream": False,
-        "options": {"temperature": 0, "seed": 13},
+        "options": {"temperature": 0, "seed": 13, "num_ctx": num_ctx},
         "messages": [{"role": "user", "content": prompt}],
     }
     req = urllib.request.Request(
@@ -583,7 +584,11 @@ def ollama_rewrite_prompt(
     if cache_file:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         cache_file.write_text(
-            json.dumps({"rewriter": rewriter_id, "prompt_sha256": cache_key, "response": text}, ensure_ascii=False, indent=2) + "\n",
+            json.dumps(
+                {"rewriter": rewriter_id, "num_ctx": num_ctx, "prompt_sha256": cache_key, "response": text},
+                ensure_ascii=False,
+                indent=2,
+            ) + "\n",
             encoding="utf-8",
         )
     return text, rewriter_id
@@ -675,3 +680,29 @@ def build_source_manifest_entry(
         "stats": stats,
         "note": spec.note,
     }
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    import argparse
+    import sys
+
+    ap = argparse.ArgumentParser(description="KB1 source utilities.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_gold = sub.add_parser("verify-gold-labels", help="Verify a *_labels.json file contains no raw 'text' keys")
+    p_gold.add_argument("path", help="Path to data_kb1/gold_audit/*_labels.json")
+    args = ap.parse_args(argv)
+    if args.cmd == "verify-gold-labels":
+        payload = json.loads(Path(args.path).read_text(encoding="utf-8"))
+        try:
+            validate_gold_audit_labels_payload(payload)
+        except ValueError as exc:
+            print(f"FAIL {exc}", file=sys.stderr)
+            return 2
+        print(f"OK {args.path} (no raw 'text' keys)")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())

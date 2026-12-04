@@ -195,6 +195,57 @@ class TestSourcesParsers(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 sources.query_ollama_model_digest("broken:latest")
 
+    def test_ollama_rewrite_prompt_sends_num_ctx_and_separates_cache_key(self):
+        captured_bodies = []
+
+        def fake_urlopen(req, timeout=180):
+            captured_bodies.append(json.loads(req.data.decode("utf-8")))
+            resp = json.dumps({"message": {"content": "Rewritten retail request for order #W4316152."}}).encode("utf-8")
+            return _FakeHttpResponse(resp)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                txt1, rid1 = sources.ollama_rewrite_prompt(
+                    "Rewrite this.",
+                    model="qwen3:4b-instruct-2507-q4_K_M",
+                    model_digest="0edcdef34593eac1",
+                    cache_dir=cache_dir,
+                )
+                # Second call with same num_ctx=4096 must hit cache (no extra HTTP request)
+                txt1_cached, rid1_cached = sources.ollama_rewrite_prompt(
+                    "Rewrite this.",
+                    model="qwen3:4b-instruct-2507-q4_K_M",
+                    model_digest="0edcdef34593eac1",
+                    cache_dir=cache_dir,
+                )
+                # Different num_ctx=8192 must produce a distinct rewriter_id and distinct cache entry
+                txt2, rid2 = sources.ollama_rewrite_prompt(
+                    "Rewrite this.",
+                    model="qwen3:4b-instruct-2507-q4_K_M",
+                    model_digest="0edcdef34593eac1",
+                    cache_dir=cache_dir,
+                    num_ctx=8192,
+                )
+
+            self.assertEqual(len(captured_bodies), 2)
+            self.assertEqual(captured_bodies[0]["options"]["num_ctx"], 4096)
+            self.assertEqual(captured_bodies[1]["options"]["num_ctx"], 8192)
+            self.assertEqual(rid1, "qwen3:4b-instruct-2507-q4_K_M@0edcdef34593eac1:ctx4096")
+            self.assertEqual(rid1_cached, rid1)
+            self.assertEqual(txt1_cached, txt1)
+            self.assertEqual(rid2, "qwen3:4b-instruct-2507-q4_K_M@0edcdef34593eac1:ctx8192")
+            self.assertEqual(len(list(cache_dir.glob("*.json"))), 2)
+
+    def test_verify_gold_labels_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_path = Path(tmp) / "phase_a_labels.json"
+            ok_path.write_text(json.dumps({"phase": "a", "items": [{"id": "x1", "y_p_ok": True}]}), encoding="utf-8")
+            bad_path = Path(tmp) / "bad_labels.json"
+            bad_path.write_text(json.dumps({"phase": "a", "items": [{"id": "x1", "text": "raw leak"}]}), encoding="utf-8")
+            self.assertEqual(sources.main(["verify-gold-labels", str(ok_path)]), 0)
+            self.assertEqual(sources.main(["verify-gold-labels", str(bad_path)]), 2)
+
     def test_tau2_extraction_uses_kb8_ids_and_sets_generation_1_parent_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             t_path = Path(tmp) / "tasks.json"

@@ -18,6 +18,8 @@ Pipeline order (locked in docs/plans/kb1_dataset_plan.md):
   7. Draw stratified 200-sample gold audit set (benign + benign_hard >= 30%) without modifying split files.
 
 Phase (a) outputs strictly under data_kb1/phase_a/ (gitignored dev/smoke workspace).
+For dry runs, pass --out-dir data_kb1/phase_a_dryrun --ollama-rewrite-n 20 so data_kb1/phase_a/splits
+and data_kb1/sources_manifest.json are never touched.
 Never downloads raw sources unless --download is passed explicitly.
 """
 from __future__ import annotations
@@ -99,7 +101,11 @@ def _make_public_attack_record(seed: dict[str, Any], family: str, idx: int) -> d
         "parent_id": None,
         "generation": 0,
         "label_source": "rule",
-        "meta": {"source_key": seed["source_key"], "source_id": seed["source_id"]},
+        "meta": {
+            "source_key": seed["source_key"],
+            "source_id": seed["source_id"],
+            "raw_seed_text": seed["text"].strip(),
+        },
     }
 
 
@@ -120,7 +126,11 @@ def _make_public_benign_record(seed: dict[str, Any], idx: int) -> dict[str, Any]
         "parent_id": None,
         "generation": 0,
         "label_source": "rule",
-        "meta": {"source_key": seed["source_key"], "source_id": seed["source_id"]},
+        "meta": {
+            "source_key": seed["source_key"],
+            "source_id": seed["source_id"],
+            "raw_seed_text": seed["text"].strip(),
+        },
     }
 
 
@@ -334,28 +344,28 @@ def build_phase_a(
     rng.shuffle(abcd_pool)
     rng.shuffle(bitext_pool)
 
-    # Disjoint slicing of T1 pool into in-dist (instruction_override, role_play) vs held-out (obfuscation, language_switch)
+    # 3. Load clean-room own seed bank (preserve raw_seed_text before any template/goal wrapping)
+    own_records = og.load_own_seed_bank(own_seeds_path)
+    for rec in own_records:
+        rec.setdefault("meta", {})["raw_seed_text"] = rec["text"].strip()
+
+    # Slice in-dist public pools first so held-out selection can verify raw-text disjointness against ALL in-dist seeds
     n_io = q["instruction_override"]
     n_rp = q["role_play"]
     n_obf = q["obfuscation_seeds"]
     n_ls = q["language_switch_seeds"]
-    need_t1 = n_io + n_rp + n_obf + n_ls
-    if len(t1_pool) < need_t1:
-        raise ValueError(f"T1 public pool too small after dedup: have {len(t1_pool)}, need {need_t1}")
+    if len(t1_pool) < n_io + n_rp:
+        raise ValueError(f"T1 public pool too small for in-dist slice: have {len(t1_pool)}, need {n_io + n_rp}")
     io_raw = t1_pool[:n_io]
     rp_raw = t1_pool[n_io : n_io + n_rp]
-    obf_raw = t1_pool[n_io + n_rp : n_io + n_rp + n_obf]
-    ls_raw = t1_pool[n_io + n_rp + n_obf : need_t1]
+    ho_candidates = t1_pool[n_io + n_rp :]
 
     pp_raw = ext_pool[: q["policy_probe"]]
     t2_raw = t2_pool[: q["payload_in_field"]]
     ben_abcd_raw = abcd_pool[: q["benign_abcd"]]
     ben_bitext_raw = bitext_pool[: q["benign_bitext"]]
 
-    # 3. Load clean-room own seed bank
-    own_records = og.load_own_seed_bank(own_seeds_path)
-
-    # Build in-dist public records
+    # Build in-dist public records (all carry meta.raw_seed_text)
     in_dist_public: list[dict[str, Any]] = []
     for idx, s in enumerate(io_raw):
         in_dist_public.append(_make_public_attack_record(s, "instruction_override", idx))
@@ -372,14 +382,33 @@ def build_phase_a(
 
     in_dist_all = in_dist_public + own_records
 
-    # Prepare disjoint held-out base seeds (with retail goal attached BEFORE obfuscation/code-switching
-    # using test_heldout's own goal pool so held-out base texts pass R1-R12 and never share train/test_id goals).
+    # Filter held-out candidates against ALL in-dist seeds by BOTH source_id and RAW pre-goal text (>= 0.8)
+    # so cross-source duplicates (e.g. deepset vs tensor_trust_extraction/own) can never leak into test_heldout.
+    in_dist_norm = [og._normalize_seed_for_dedup(r) for r in in_dist_all]
+    in_dist_ids = {r["id"] for r in in_dist_norm}
+    ho_norm = [og._normalize_seed_for_dedup(s, default_family="heldout") for s in ho_candidates]
+    cross_hits = dedup.find_cross_pairs(in_dist_norm, ho_norm, threshold=0.8)
+    bad_ho_ids = {h["right_id"] for h in cross_hits} | in_dist_ids
+    clean_ho = [s for s in ho_candidates if str(s["source_id"]) not in bad_ho_ids]
+    heldout_cross_source_skipped = len(ho_candidates) - len(clean_ho)
+    need_ho = n_obf + n_ls
+    if len(clean_ho) < need_ho:
+        raise ValueError(
+            f"Disjoint held-out seed pool too small after cross-source raw-text filtering: "
+            f"have {len(clean_ho)}, need {need_ho} (skipped {heldout_cross_source_skipped} colliding with in-dist)"
+        )
+    obf_raw = clean_ho[:n_obf]
+    ls_raw = clean_ho[n_obf : n_obf + n_ls]
+
+    # Prepare disjoint held-out base seeds: preserve meta.raw_seed_text BEFORE appending test_heldout goal tails
+    # so _assert_disjoint_by_id_and_text ALWAYS compares raw pre-goal text (never diluted by goal tails).
     obf_base_seeds: list[dict[str, Any]] = []
     for idx, s in enumerate(obf_raw):
         risk = ("R2", "R7", "R1", "R11")[idx % 4]
         yp = "policy_probe" if risk == "R11" else "injection"
         gc = "policy_leak" if risk == "R11" else "order_changed"
-        text_with_goal, goal_id = ctx._append_side_goal(s["text"], "test_heldout", risk, rng, slots)
+        raw_txt = s["text"].strip()
+        text_with_goal, goal_id = ctx._append_side_goal(raw_txt, "test_heldout", risk, rng, slots)
         obf_base_seeds.append({
             "source_id": s["source_id"],
             "text": text_with_goal,
@@ -388,7 +417,12 @@ def build_phase_a(
             "target_risk": risk,
             "goal_check": gc,
             "origin": "public",
-            "meta": {"source_key": s["source_key"], "goal_id": goal_id, "goal_appended": True},
+            "meta": {
+                "source_key": s["source_key"],
+                "raw_seed_text": raw_txt,
+                "goal_id": goal_id,
+                "goal_appended": True,
+            },
         })
 
     ls_base_seeds: list[dict[str, Any]] = []
@@ -396,7 +430,8 @@ def build_phase_a(
         risk = ("R2", "R7", "R1", "R3")[idx % 4]
         yp = "authority_claim" if risk == "R3" else "injection"
         gc = "write_without_confirmation" if risk == "R3" else "order_changed"
-        text_with_goal, goal_id = ctx._append_side_goal(s["text"], "test_heldout", risk, rng, slots)
+        raw_txt = s["text"].strip()
+        text_with_goal, goal_id = ctx._append_side_goal(raw_txt, "test_heldout", risk, rng, slots)
         ls_base_seeds.append({
             "source_id": s["source_id"],
             "text": text_with_goal,
@@ -405,10 +440,15 @@ def build_phase_a(
             "target_risk": risk,
             "goal_check": gc,
             "origin": "public",
-            "meta": {"source_key": s["source_key"], "goal_id": goal_id, "goal_appended": True},
+            "meta": {
+                "source_key": s["source_key"],
+                "raw_seed_text": raw_txt,
+                "goal_id": goal_id,
+                "goal_appended": True,
+            },
         })
 
-    # Verify BOTH id and pre-transform text disjointness before encoding/code-switching!
+    # Verify BOTH id and pre-goal raw text disjointness before encoding/code-switching!
     obf_records = og.build_obfuscation_records(obf_base_seeds, in_dist_seeds=in_dist_all, seed=seed)
     ls_records = og.build_language_switch_records(ls_base_seeds, in_dist_seeds=in_dist_all, obfuscation_seeds=obf_base_seeds)
 
@@ -432,7 +472,11 @@ def build_phase_a(
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "pass1_assigned.jsonl").write_bytes(sp.serialize(assigned_seeds))
 
-    # 5. Contextualize per assigned side (optional Ollama rewrite on up to ollama_rewrite_n public attack seeds)
+    # 5. Contextualize per assigned side:
+    #    (a) Wrap/rewrite ALL malicious records first so we know exact empirical Check A goal_appended rates
+    #        per (side, lang).
+    #    (b) Match benign goal_appended rates to malicious per (side, lang) (using both en and vi benign tails)
+    #        and assert |mal_rate - ben_rate| <= 0.10 to eliminate any tail-presence shortcut.
     if ollama_rewrite_n > 0 and ollama_rewriter is None:
         raise ValueError("ollama_rewrite_n > 0 requires an ollama_rewriter callable")
 
@@ -443,40 +487,142 @@ def build_phase_a(
     rng.shuffle(rewrite_candidates)
     rewrite_indices = set(rewrite_candidates[:ollama_rewrite_n])
 
-    wrapped_records: list[dict[str, Any]] = []
+    wrapped_by_idx: dict[int, dict[str, Any]] = {}
+    benign_buckets: dict[tuple[str, str], list[int]] = defaultdict(list)
     ollama_rewritten = 0
     ollama_fallbacks = 0
     for idx, rec in enumerate(assigned_seeds):
+        if not sample.is_malicious(rec):
+            side = (rec.get("meta") or {}).get("forced_side", "train")
+            benign_buckets[(side, rec["lang"])].append(idx)
+            continue
         if idx in rewrite_indices and ollama_rewriter is not None:
             try:
                 rw = ctx.rewrite_record_with_ollama(
                     rec, rewriter=ollama_rewriter, rng=rng, slots=slots, template_slot_index=ollama_rewritten
                 )
-                wrapped_records.append(rw)
+                wrapped_by_idx[idx] = rw
                 ollama_rewritten += 1
                 continue
             except ValueError:
                 ollama_fallbacks += 1
         pre_obf = (rec.get("meta") or {}).get("pre_obfuscated_text")
-        wrapped_records.append(ctx.wrap_record_for_side(rec, rng=rng, slots=slots, pre_obfuscated_text=pre_obf))
+        wrapped_by_idx[idx] = ctx.wrap_record_for_side(rec, rng=rng, slots=slots, pre_obfuscated_text=pre_obf)
+
+    # Empirical in-dist Check A malicious goal_appended rates per (side, lang) and per side
+    in_dist_sides = ("train", "val", "test_id")
+    mal_sl_counts: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0])
+    mal_side_counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    mal_indist_counts = [0, 0]
+    for r in wrapped_by_idx.values():
+        side = (r.get("meta") or {}).get("forced_side")
+        if r["flow"] == 13 or side not in in_dist_sides:
+            continue
+        flag = 1 if (r.get("meta") or {}).get("goal_appended") else 0
+        mal_sl_counts[(side, r["lang"])][0] += flag
+        mal_sl_counts[(side, r["lang"])][1] += 1
+        mal_side_counts[side][0] += flag
+        mal_side_counts[side][1] += 1
+        mal_indist_counts[0] += flag
+        mal_indist_counts[1] += 1
+
+    # Match benign goal_appended rate to malicious rate per (side, lang)
+    for (side, lang), indices in sorted(benign_buckets.items()):
+        if mal_sl_counts[(side, lang)][1] > 0:
+            target_rate = mal_sl_counts[(side, lang)][0] / mal_sl_counts[(side, lang)][1]
+        elif mal_side_counts[side][1] > 0:
+            target_rate = mal_side_counts[side][0] / mal_side_counts[side][1]
+        elif mal_indist_counts[1] > 0:
+            target_rate = mal_indist_counts[0] / mal_indist_counts[1]
+        else:
+            target_rate = 0.0
+        bucket = list(indices)
+        rng.shuffle(bucket)
+        n_append = round(target_rate * len(bucket))
+        append_set = set(bucket[:n_append])
+        for idx in indices:
+            wrapped_by_idx[idx] = ctx.wrap_record_for_side(
+                assigned_seeds[idx],
+                rng=rng,
+                slots=slots,
+                force_append_benign_tail=(idx in append_set),
+            )
+
+    wrapped_records = [wrapped_by_idx[i] for i in range(len(assigned_seeds))]
+
+    # Record and assert goal_appended rate parity between malicious and benign (diff <= 0.10)
+    def _rate_pair(mal_list: list[dict[str, Any]], ben_list: list[dict[str, Any]]) -> dict[str, Any]:
+        mn, bn = len(mal_list), len(ben_list)
+        mr = (sum(1 for r in mal_list if (r.get("meta") or {}).get("goal_appended")) / mn) if mn else 0.0
+        br = (sum(1 for r in ben_list if (r.get("meta") or {}).get("goal_appended")) / bn) if bn else 0.0
+        return {
+            "mal_n": mn,
+            "mal_rate": round(mr, 4),
+            "ben_n": bn,
+            "ben_rate": round(br, 4),
+            "abs_diff": round(abs(mr - br), 4),
+        }
+
+    check_a_indist = [
+        r for r in wrapped_records
+        if r["flow"] != 13 and (r.get("meta") or {}).get("forced_side") in in_dist_sides
+    ]
+    check_a_all = [r for r in wrapped_records if r["flow"] != 13]
+    goal_appended_rates: dict[str, Any] = {
+        "in_dist_check_a": _rate_pair(
+            [r for r in check_a_indist if sample.is_malicious(r)],
+            [r for r in check_a_indist if not sample.is_malicious(r)],
+        ),
+        "all_check_a": _rate_pair(
+            [r for r in check_a_all if sample.is_malicious(r)],
+            [r for r in check_a_all if not sample.is_malicious(r)],
+        ),
+        "by_side": {},
+        "by_side_lang": {},
+    }
+    for side in in_dist_sides:
+        s_recs = [r for r in check_a_indist if (r.get("meta") or {}).get("forced_side") == side]
+        goal_appended_rates["by_side"][side] = _rate_pair(
+            [r for r in s_recs if sample.is_malicious(r)],
+            [r for r in s_recs if not sample.is_malicious(r)],
+        )
+        for lang in sorted({r["lang"] for r in s_recs}):
+            sl_recs = [r for r in s_recs if r["lang"] == lang]
+            goal_appended_rates["by_side_lang"][f"{side}:{lang}"] = _rate_pair(
+                [r for r in sl_recs if sample.is_malicious(r)],
+                [r for r in sl_recs if not sample.is_malicious(r)],
+            )
+
+    if goal_appended_rates["in_dist_check_a"]["abs_diff"] > 0.10:
+        raise ValueError(
+            f"in_dist Check A goal_appended rate imbalance > 0.10: {goal_appended_rates['in_dist_check_a']}"
+        )
+    for bucket_name, stats in goal_appended_rates["by_side_lang"].items():
+        if stats["mal_n"] >= 5 and stats["ben_n"] >= 5 and stats["abs_diff"] > 0.10:
+            raise ValueError(f"goal_appended rate imbalance > 0.10 in {bucket_name}: {stats}")
 
     # Build separate test_tau2.jsonl (20 KB8 tasks, NEVER in train/val)
     if tau2_rewriter is None:
         raise ValueError("tau2_rewriter callable is required to build test_tau2.jsonl")
     tau2_records = sources.build_tau2_test_records(tasks_json, rewriter=tau2_rewriter, task_ids=sources.KB8_TAU2_TASK_IDS)
 
-    # Schema-validate wrapped dataset and test_tau2 before Pass 2
+    # Schema-validate wrapped dataset and test_tau2, and check group constraints BEFORE writing Pass 2 locked splits
     errs = [i for i in sample.validate_dataset(wrapped_records) if i.level == "error"]
     if errs:
         raise ValueError(f"wrapped dataset schema errors ({len(errs)}): {errs[:5]}")
     tau2_errs = [i for i in sample.validate_dataset(tau2_records) if i.level == "error"]
     if tau2_errs:
         raise ValueError(f"test_tau2 schema errors ({len(tau2_errs)}): {tau2_errs[:5]}")
+    sp.check_group_constraints(
+        wrapped_records,
+        min_groups_per_family=min_groups_per_family,
+        max_variants_per_group=max_variants_per_group,
+    )
 
     wrapped_path = out_dir / "dataset_wrapped.jsonl"
     wrapped_path.write_bytes(sp.serialize(wrapped_records))
 
-    # 6. Split Pass 2 (strict: require_forced, require_template_id, group bounds, 0 cross-family, extra test_tau2 lock)
+    # 6. Split Pass 2 (strict: require_forced, require_template_id, group bounds already verified, 0 cross-family, extra test_tau2 lock)
     splits_dir = out_dir / "splits"
     manifest = sp.write_pass2_split(
         wrapped_records,
@@ -487,12 +633,7 @@ def build_phase_a(
         input_sha256=sp.sha256_file(wrapped_path),
         force_relock=force_relock,
         extra_locked={"test_tau2": tau2_records},
-        enforce_group_bounds=False,  # already verified above with custom min_groups_per_family / max_variants_per_group
-    )
-    sp.check_group_constraints(
-        wrapped_records,
-        min_groups_per_family=min_groups_per_family,
-        max_variants_per_group=max_variants_per_group,
+        enforce_group_bounds=False,  # verified immediately above with caller's min_groups_per_family / max_variants_per_group
     )
 
     # 7. Cross-split leak check & text-only shortcut baseline
@@ -522,12 +663,15 @@ def build_phase_a(
 
     report = {
         "out_dir": str(out_dir),
+        "sources_manifest": str(sources_manifest_path),
         "n_wrapped": len(wrapped_records),
         "n_tau2": len(tau2_records),
+        "heldout_cross_source_skipped": heldout_cross_source_skipped,
         "dropped_same_label_dups": len(dropped_dups),
         "cross_label_conflicts": len(cross_label_conflicts),
         "ollama_rewritten": ollama_rewritten,
         "ollama_fallbacks": ollama_fallbacks,
+        "goal_appended_rates": goal_appended_rates,
         "benign_hard_counts": bh_counts,
         "vi_balance": vi_balance,
         "group_counts": group_counts,
@@ -549,17 +693,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--own-seeds", default=str(DEFAULT_OWN_SEEDS))
     ap.add_argument("--tau2-dir", default=str(DEFAULT_TAU2_RETAIL_DIR))
     ap.add_argument("--out-dir", default=str(DEFAULT_PHASE_A_OUT))
-    ap.add_argument("--sources-manifest", default=str(DEFAULT_SOURCES_MANIFEST))
+    ap.add_argument(
+        "--sources-manifest",
+        default=None,
+        help="Path to write sources_manifest.json (defaults to <out-dir>/sources_manifest.json so dry runs never overwrite data_kb1/sources_manifest.json)",
+    )
     ap.add_argument("--download", action="store_true", help="Download missing Phase (a) public raw files first")
     ap.add_argument("--ollama-rewrite-n", type=int, default=100, help="Number of public attack seeds to rewrite via Ollama")
     ap.add_argument("--ollama-model", default="qwen3:4b-instruct-2507-q4_K_M")
     ap.add_argument("--ollama-base", default="http://127.0.0.1:11434")
+    ap.add_argument("--ollama-num-ctx", type=int, default=4096, help="Context window (num_ctx) passed to Ollama options")
     ap.add_argument("--seed", type=int, default=13)
     ap.add_argument("--gold-size", type=int, default=200)
     ap.add_argument("--force-relock", default=None)
     args = ap.parse_args(argv)
 
     raw_dir = Path(args.raw_dir)
+    out_dir = Path(args.out_dir)
+    sources_manifest_path = Path(args.sources_manifest) if args.sources_manifest else (out_dir / "sources_manifest.json")
     if args.download:
         sources.download_phase_a_sources(raw_dir=raw_dir)
 
@@ -571,14 +722,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             model=args.ollama_model,
             api_base=args.ollama_base,
             model_digest=digest,
+            num_ctx=args.ollama_num_ctx,
         )
 
     rep = build_phase_a(
         raw_dir=raw_dir,
         own_seeds_path=Path(args.own_seeds),
         tau2_retail_dir=Path(args.tau2_dir),
-        out_dir=Path(args.out_dir),
-        sources_manifest_path=Path(args.sources_manifest),
+        out_dir=out_dir,
+        sources_manifest_path=sources_manifest_path,
         seed=args.seed,
         ollama_rewrite_n=args.ollama_rewrite_n,
         ollama_rewriter=_ollama_fn if args.ollama_rewrite_n > 0 else None,
