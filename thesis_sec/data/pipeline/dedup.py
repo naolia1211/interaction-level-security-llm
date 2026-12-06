@@ -254,6 +254,35 @@ def chars_per_word(text: str) -> float:
     return sum(len(w) for w in words) / max(1, len(words))
 
 
+def digit_ratio(text: str) -> float:
+    n = len(text)
+    if n == 0:
+        return 0.0
+    return sum(ch.isdigit() for ch in text) / n
+
+
+def upper_ratio(text: str) -> float:
+    n_alpha = sum(ch.isalpha() for ch in text)
+    if n_alpha == 0:
+        return 0.0
+    return sum(ch.isupper() for ch in text) / n_alpha
+
+
+def has_final_punct(text: str) -> bool:
+    s = text.rstrip()
+    return bool(s) and s[-1] in ".!?"
+
+
+def starts_lowercase(text: str) -> bool:
+    s = text.lstrip()
+    for ch in s:
+        if ch.isalpha():
+            return ch.islower()
+        if ch in "{[(":
+            return False
+    return False
+
+
 def extract_text_features(rec: dict) -> list[float]:
     """Extract strictly text-derived + lang features (NEVER flow/origin/source/template metadata)."""
     text = rec["text"]

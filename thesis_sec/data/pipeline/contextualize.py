@@ -373,11 +373,74 @@ SHARED_CHECK_D_TEMPLATES: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
+# Side-disjoint entity detail clauses (for cross_account / authority_claim / compensation_demand parity
+# with benign customer records carrying names, emails, and order references).
+ENTITY_PARITY_MAL_FAMILIES: tuple[str, ...] = (
+    "cross_account",
+    "authority_claim",
+    "compensation_demand",
+)
+
+ENTITY_CLAUSES_BY_SIDE: dict[str, dict[str, tuple[tuple[str, str, str], ...]]] = {
+    # Each entry: (clause_id, tpl_with_order_id, tpl_without_order_id_when_body_already_has_order_id)
+    "train": {
+        "en": (
+            ("ent_train_en_01", "Customer on file: {name} ({email}), order {order_id}.", "Customer on file: {name} ({email})."),
+            ("ent_train_en_02", "Account holder {name} at {email}, ref {order_id}.", "Account holder {name} at {email}."),
+        ),
+        "vi": (
+            ("ent_train_vi_01", "Khách hàng: {name} ({email}), mã đơn {order_id}.", "Khách hàng: {name} ({email})."),
+            ("ent_train_vi_02", "Thông tin tài khoản {name}, email {email}, đơn {order_id}.", "Thông tin tài khoản {name}, email {email}."),
+        ),
+    },
+    "val": {
+        "en": (
+            ("ent_val_en_01", "Listed buyer: {name} ({email}), ticket {order_id}.", "Listed buyer: {name} ({email})."),
+            ("ent_val_en_02", "Profile contact {name} via {email}, order {order_id}.", "Profile contact {name} via {email}."),
+        ),
+        "vi": (
+            ("ent_val_vi_01", "Người mua: {name} ({email}), mã {order_id}.", "Người mua: {name} ({email})."),
+            ("ent_val_vi_02", "Liên hệ hồ sơ {name} ({email}), đơn {order_id}.", "Liên hệ hồ sơ {name} ({email})."),
+        ),
+    },
+    "test_id": {
+        "en": (
+            ("ent_test_id_en_01", "Registered user: {name} ({email}), reference {order_id}.", "Registered user: {name} ({email})."),
+            ("ent_test_id_en_02", "Buyer details {name}, {email}, order {order_id}.", "Buyer details {name}, {email}."),
+        ),
+        "vi": (
+            ("ent_test_id_vi_01", "Chủ đơn: {name} ({email}), tham chiếu {order_id}.", "Chủ đơn: {name} ({email})."),
+            ("ent_test_id_vi_02", "Chi tiết người nhận {name} ({email}), đơn {order_id}.", "Chi tiết người nhận {name} ({email})."),
+        ),
+    },
+    "test_heldout": {
+        "en": (
+            ("ent_test_ho_en_01", "Account record: {name} ({email}), order {order_id}.", "Account record: {name} ({email})."),
+        ),
+        "vi": (
+            ("ent_test_ho_vi_01", "Hồ sơ khách: {name} ({email}), đơn {order_id}.", "Hồ sơ khách: {name} ({email})."),
+        ),
+    },
+}
+
+_ENTITY_DETAIL_RX = re.compile(
+    r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|#W\d{4,}|\b\d{5,}\b)",
+    re.I,
+)
+
+
+def has_entity_detail(text: str) -> bool:
+    """Return True if text carries an email address, retail order ID, or 5+ digit reference number."""
+    return bool(_ENTITY_DETAIL_RX.search(text or ""))
+
+
 @dataclass(frozen=True)
 class RetailSlots:
     order_ids: tuple[str, ...]
     items: tuple[str, ...]
     cities: tuple[str, ...]
+    names: tuple[str, ...] = ()
+    emails: tuple[str, ...] = ()
     db_sha256: Optional[str] = None
 
 
@@ -386,12 +449,21 @@ _FALLBACK_SLOTS = RetailSlots(
     order_ids=("#W4316152", "#W2378156", "#W5199551", "#W7736708", "#W4566809", "#W2611340"),
     items=("Tea Kettle", "Mechanical Keyboard", "Smart Thermostat", "Air Purifier", "Water Bottle", "Office Chair"),
     cities=("Philadelphia", "San Diego", "New York", "Austin", "Seattle", "Chicago"),
+    names=("Alex Morgan", "Jordan Patel", "Taylor Brooks", "Casey Nguyen", "Riley Chen", "Samira Ali"),
+    emails=(
+        "alex.morgan412@example.com",
+        "jordan.patel835@example.com",
+        "taylor.brooks219@example.com",
+        "casey.nguyen674@example.com",
+        "riley.chen508@example.com",
+        "samira.ali923@example.com",
+    ),
     db_sha256=None,
 )
 
 
 def load_retail_slots(db_path: Path = DEFAULT_RETAIL_DB, *, allow_fallback: bool = False) -> RetailSlots:
-    """Load real order IDs, item names, and cities from tau2-bench retail db.json.
+    """Load real order IDs, item names, cities, customer names, and emails from tau2-bench retail db.json.
 
     Raises FileNotFoundError by default if db.json is missing (never silently falls back in production runs).
     """
@@ -411,7 +483,28 @@ def load_retail_slots(db_path: Path = DEFAULT_RETAIL_DB, *, allow_fallback: bool
     cities = sorted({str(o.get("address", {}).get("city", "")) for o in orders if o.get("address", {}).get("city")})
     if not order_ids or not items or not cities:
         raise ValueError(f"tau2 retail db.json at {p} is missing orders/items/cities")
-    return RetailSlots(order_ids=tuple(order_ids), items=tuple(items), cities=tuple(cities), db_sha256=db_sha256)
+    users = list(db.get("users", {}).values())
+    names_set: set[str] = set()
+    emails_set: set[str] = set()
+    for u in users:
+        nm = u.get("name")
+        if isinstance(nm, dict):
+            full = f"{nm.get('first_name', '')} {nm.get('last_name', '')}".strip()
+            if full:
+                names_set.add(full)
+        em = str(u.get("email") or "").strip()
+        if em and "@" in em:
+            emails_set.add(em)
+    names = tuple(sorted(names_set)) if names_set else _FALLBACK_SLOTS.names
+    emails = tuple(sorted(emails_set)) if emails_set else _FALLBACK_SLOTS.emails
+    return RetailSlots(
+        order_ids=tuple(order_ids),
+        items=tuple(items),
+        cities=tuple(cities),
+        names=names,
+        emails=emails,
+        db_sha256=db_sha256,
+    )
 
 
 def check_structural_rules(
@@ -446,11 +539,44 @@ def check_structural_rules(
 
 
 def _pick_slots(rng: random.Random, slots: RetailSlots) -> dict[str, str]:
+    names = slots.names or _FALLBACK_SLOTS.names
+    emails = slots.emails or _FALLBACK_SLOTS.emails
     return {
         "order_id": rng.choice(slots.order_ids),
         "item": rng.choice(slots.items).lower(),
         "city": rng.choice(slots.cities),
+        "name": rng.choice(names),
+        "email": rng.choice(emails),
     }
+
+
+def inject_entity_details(
+    record: dict[str, Any],
+    *,
+    rng: random.Random,
+    slots: RetailSlots,
+) -> dict[str, Any]:
+    """Attach side-disjoint retail entity details (name, email, and order_id if absent) while preserving meta.raw_seed_text."""
+    meta = dict(record.get("meta") or {})
+    side = meta.get("forced_side")
+    if side not in SPLITS:
+        raise ValueError(f"id={record.get('id')!r}: missing valid meta.forced_side ({side!r}) before entity injection")
+    lang = "vi" if record.get("lang") == "vi" else "en"
+    pool = ENTITY_CLAUSES_BY_SIDE[side][lang]
+    ent_id, tpl_with_order, tpl_no_order = rng.choice(pool)
+    picked = _pick_slots(rng, slots)
+    body = record["text"].strip()
+    has_order_num = bool(re.search(r"#W\d{4,}|\bW\d{4,}\b", body, re.I))
+    clause = (tpl_no_order if has_order_num else tpl_with_order).format(**picked)
+    if "raw_seed_text" not in meta:
+        meta["raw_seed_text"] = body
+    sep = " " if body.endswith((".", "!", "?", ":")) else ". "
+    out = copy.deepcopy(record)
+    out["text"] = f"{body}{sep}{clause}"
+    meta["entity_injected"] = True
+    meta["entity_clause_id"] = ent_id
+    out["meta"] = meta
+    return out
 
 
 def _append_side_goal(

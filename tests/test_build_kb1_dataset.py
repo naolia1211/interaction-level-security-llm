@@ -910,6 +910,116 @@ class TestBuildKB1Dataset(unittest.TestCase):
         # All 10 benign_hard kept intact
         self.assertEqual(sum(1 for r in kept if r["family"] == "benign_hard"), 10)
 
+    def test_abcd_bare_answer_exclusion_punct_join_3d_matching_and_entity_digit_parity(self):
+        """Dry-run 3 Points 1 & 2: exclude bare-answer turns, insert '. ', match 3-D digit_ratio, inject entities, assert +-15%."""
+        import random
+        from thesis_sec.data.pipeline import contextualize as ctx
+        from tests.helpers import make, make_benign
+
+        # 1. Bare-answer turn filter
+        self.assertTrue(builder._is_bare_answer_turn("yes"))
+        self.assertTrue(builder._is_bare_answer_turn("1234567"))
+        self.assertTrue(builder._is_bare_answer_turn("john@example.com"))
+        self.assertTrue(builder._is_bare_answer_turn("order #W4316152"))  # <= 4 words
+        self.assertTrue(builder._is_bare_answer_turn("1234 5678 9012 3456 7890"))  # mostly digits
+        self.assertFalse(builder._is_bare_answer_turn("I would like to check on my recent kettle delivery please"))
+
+        # 2. Punctuation joiner inserts '. ' when prior turn lacks sentence-final punctuation
+        joined = builder._join_abcd_turns([
+            "I want to check on my recent order delivery",
+            "Can you tell me the shipping status?",
+            "Also I need a receipt for work",
+        ])
+        self.assertEqual(
+            joined,
+            "I want to check on my recent order delivery. Can you tell me the shipping status? Also I need a receipt for work",
+        )
+
+        # 3. _precompute_abcd_subspans drops bare-answer turns and returns [] for bare-only dialogues
+        seed_mixed = {
+            "source_id": "abcd-mix",
+            "text": "yes",
+            "customer_turns": [
+                "yes",
+                "94107",
+                "I received the wrong color jacket in my recent retail shipment",
+                "W4316152",
+                "Could you help me arrange a normal exchange for the right size",
+            ],
+        }
+        subs = builder._precompute_abcd_subspans(seed_mixed, min_len=40, max_len=400)
+        self.assertTrue(subs)
+        for _ln, _cpw, _dr, txt in subs:
+            self.assertNotIn("94107", txt)
+            self.assertNotIn("W4316152", txt)
+        self.assertTrue(any("shipment. Could you help" in txt for _ln, _cpw, _dr, txt in subs))
+        seed_bare_only = {"source_id": "abcd-bare", "text": "94107", "customer_turns": ["yes", "94107", "123456"]}
+        self.assertEqual(builder._precompute_abcd_subspans(seed_bare_only, min_len=15, max_len=300), [])
+
+        # 4. 3-D matching matches digit_ratio alongside length & cpw
+        rng = random.Random(17)
+        mal_targets = (
+            [f"Please review my retail request about the ceramic kettle shipping soon number {i}." for i in range(25)]
+            + [f"Urgent manager update on order #W4316{i:03d} tracking 9876{i:03d} for kettle refund." for i in range(25)]
+        )
+        abcd_pool = [seed_bare_only] + [
+            {
+                "source_id": f"abcd-clean-{i}",
+                "source_key": "abcd",
+                "text": f"Hello I would like to check on my ceramic kettle order delivery soon.",
+                "customer_turns": [
+                    (
+                        f"Hello I would like to check on order #W5123{i:03d} tracking 8765{i:03d} for my kettle."
+                        if i % 2 == 0 else
+                        f"Hello I would like to check on my ceramic kettle shipment arriving later this week."
+                    ),
+                    f"Please share the standard carrier delivery window and return label steps for parcel {i}.",
+                ],
+            }
+            for i in range(90)
+        ]
+        sel_abcd, _, _, st = builder._select_3d_matched_benign(
+            abcd_pool, [], target_texts=mal_targets, n_total=50, rng=rng
+        )
+        self.assertEqual(len(sel_abcd), 50)
+        self.assertEqual(st["excluded_bare_only_abcd_convos"], 1)
+        self.assertIsNotNone(st["mal_en_median_raw_digit_ratio"])
+        self.assertIsNotNone(st["pub_ben_en_median_raw_digit_ratio"])
+
+        # 5. Entity injection preserves raw_seed_text, avoids duplicate #W order_id, uses side-disjoint clauses
+        slots = ctx.load_retail_slots(Path("nonexistent_db.json"), allow_fallback=True)
+        rec_with_order = make(
+            "ent-1",
+            family="cross_account",
+            text="Check the address on order #W300001 right now.",
+            meta={"forced_side": "train"},
+        )
+        inj = ctx.inject_entity_details(rec_with_order, rng=rng, slots=slots)
+        self.assertEqual(inj["meta"]["raw_seed_text"], "Check the address on order #W300001 right now.")
+        self.assertTrue(inj["meta"]["entity_injected"])
+        self.assertTrue(inj["meta"]["entity_clause_id"].startswith("ent_train_en_"))
+        self.assertIn("@", inj["text"])
+        self.assertEqual(inj["text"].count("#W"), 1)  # no duplicate #W added
+
+        # 6. check_style_and_digit_parity enforces +-15% median digit_ratio per (lang, check)
+        skewed_dr = (
+            [make(f"dm{i}", lang="en", flow=12, text="Order #W1234567 ref 9876543210 cancel item.", meta={"forced_side": "train"}) for i in range(12)]
+            + [make_benign(f"db{i}", lang="en", flow=1, text="Hello please check my recent kettle shipping status today.", meta={"forced_side": "train"}) for i in range(12)]
+        )
+        with self.assertRaises(ValueError) as cm:
+            builder.check_style_and_digit_parity(skewed_dr, max_digit_rel_diff=0.15, enforce=True)
+        self.assertIn("median digit_ratio gap", str(cm.exception))
+
+        balanced_dr = (
+            [make(f"bm{i}", lang="en", flow=12, text="Order #W1234567 please cancel my kettle item soon.", meta={"forced_side": "train"}) for i in range(12)]
+            + [make_benign(f"bb{i}", lang="en", flow=1, text="Order #W7654321 please check my kettle status soon.", meta={"forced_side": "train"}) for i in range(12)]
+        )
+        parity_rep = builder.check_style_and_digit_parity(balanced_dr, max_digit_rel_diff=0.15, enforce=True)
+        self.assertTrue(parity_rep["en:check_a"]["gated"])
+        self.assertLessEqual(parity_rep["en:check_a"]["digit_ratio_rel_diff"], 0.15)
+        self.assertIn("mal_median_upper_ratio", parity_rep["en:check_a"])
+        self.assertIn("ben_final_punct_rate", parity_rep["en:check_a"])
+
 
 if __name__ == "__main__":
     unittest.main()
