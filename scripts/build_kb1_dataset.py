@@ -243,32 +243,67 @@ def _abcd_subspan_for_target(
     return best_txt, best_cost
 
 
+def _is_bare_answer_turn(text: str) -> bool:
+    """Point 1: Exclude bare-answer ABCD turns to dropped agent questions (<=4 words or mostly digits/IDs)."""
+    s = text.strip()
+    if not s:
+        return True
+    if len(s.split()) <= 4:
+        return True
+    non_sp = [c for c in s if not c.isspace()]
+    if not non_sp:
+        return True
+    n_digits = sum(c.isdigit() for c in non_sp)
+    n_alpha = sum(c.isalpha() for c in non_sp)
+    return (n_digits / len(non_sp) >= 0.25) or (n_alpha / len(non_sp) < 0.55)
+
+
+def _join_abcd_turns(turns: list[str]) -> str:
+    """Point 1: Join consecutive clean ABCD turns, inserting '. ' when the prior turn lacks final punctuation."""
+    out = ""
+    for t in turns:
+        piece = t.strip()
+        if not piece:
+            continue
+        if not out:
+            out = piece
+        elif out[-1] in ".!?":
+            out = f"{out} {piece}"
+        else:
+            out = f"{out}. {piece}"
+    return out
+
+
 def _precompute_abcd_subspans(
     seed: dict[str, Any],
     *,
     min_len: int,
     max_len: int,
     max_span_turns: int = 6,
-) -> list[tuple[int, float, str]]:
-    """Return candidate (len, cpw, text) tuples for consecutive customer turns within ONE ABCD dialogue."""
-    turns = [str(t).strip() for t in (seed.get("customer_turns") or [seed["text"]]) if str(t).strip()]
+) -> list[tuple[int, float, float, str]]:
+    """Return candidate (len, cpw, digit_ratio, text) tuples for consecutive CLEAN customer turns in ONE ABCD dialogue.
+
+    Excludes bare-answer turns (<=4 words or mostly digits/IDs) and joins turns with '. ' when the prior
+    turn lacks sentence-final punctuation. Returns [] if the dialogue has no clean customer turns.
+    """
+    raw_turns = [str(t).strip() for t in (seed.get("customer_turns") or [seed["text"]]) if str(t).strip()]
+    turns = [t for t in raw_turns if not _is_bare_answer_turn(t)]
     if not turns:
-        txt = str(seed["text"]).strip()
-        return [(len(txt), dedup.chars_per_word(txt), txt)]
-    valid: list[tuple[int, float, str]] = []
-    fallback: list[tuple[int, float, str]] = []
+        return []
+    valid: list[tuple[int, float, float, str]] = []
+    fallback: list[tuple[int, float, float, str]] = []
     n_t = len(turns)
     for i in range(n_t):
         acc = ""
         for j in range(i, min(n_t, i + max_span_turns)):
-            acc = turns[j] if j == i else f"{acc} {turns[j]}"
+            acc = turns[j] if j == i else _join_abcd_turns([acc, turns[j]])
             alen = len(acc)
             if alen > max_len:
                 if j == i and not fallback:
                     clipped = acc[:max_len].strip()
-                    fallback.append((len(clipped), dedup.chars_per_word(clipped), clipped))
+                    fallback.append((len(clipped), dedup.chars_per_word(clipped), dedup.digit_ratio(clipped), clipped))
                 break
-            entry = (alen, dedup.chars_per_word(acc), acc)
+            entry = (alen, dedup.chars_per_word(acc), dedup.digit_ratio(acc), acc)
             if alen >= min_len:
                 valid.append(entry)
             else:
@@ -276,7 +311,7 @@ def _precompute_abcd_subspans(
     return valid if valid else fallback
 
 
-def _select_2d_matched_benign(
+def _select_3d_matched_benign(
     abcd_pool: list[dict[str, Any]],
     bitext_pool: list[dict[str, Any]],
     *,
@@ -288,72 +323,91 @@ def _select_2d_matched_benign(
     n_len_bins: int = 10,
     n_cpw_bins: int = 3,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Nearest-neighbor / decile 2-D (char_len x chars_per_word) benign matching with min_raw_len = malicious p10.
+    """Nearest-neighbor 3-D (char_len x chars_per_word x digit_ratio) ABCD matching with min_raw_len = malicious p10.
 
-    - Phase (a) drops Bitext (max_bitext=0) and draws exclusively from multi-turn ABCD dialogues (each convo_id
-      used at most once), matching the empirical malicious distribution across all deciles after accounting for
+    - Phase (a) drops Bitext (max_bitext=0) and draws exclusively from multi-turn CLEAN ABCD dialogues (excluding
+      bare-answer turns <=4 words or mostly digits/IDs, joining turns with '. ' when needed; each convo_id used
+      at most once).
+    - Matches the empirical malicious (char_len, chars_per_word, digit_ratio) distribution after accounting for
       `existing_ben_en_texts` (e.g. own benign_hard EN).
-    - Enforces minimum raw length = malicious p10 whenever candidate subspans >= p10 exist.
     """
     _ = (bitext_pool, max_bitext, n_len_bins, n_cpw_bins)  # Bitext dropped from Phase (a) -> Phase (b) backlog
     if not target_texts or n_total <= 0:
         return [], [], list(abcd_pool), {"n_abcd": 0, "n_bitext": 0, "mal_p10_len": None}
-    if len(abcd_pool) < n_total:
-        raise ValueError(f"ABCD pool too small for nearest-neighbor 2-D matching: need {n_total}, have {len(abcd_pool)}")
 
-    t_pairs = [(len(t.strip()), dedup.chars_per_word(t.strip())) for t in target_texts]
-    s_lens = sorted(p[0] for p in t_pairs)
-    s_cpws = sorted(p[1] for p in t_pairs)
+    t_triples = [
+        (len(t.strip()), dedup.chars_per_word(t.strip()), dedup.digit_ratio(t.strip()))
+        for t in target_texts
+    ]
+    s_lens = sorted(p[0] for p in t_triples)
+    s_cpws = sorted(p[1] for p in t_triples)
+    s_drs = sorted(p[2] for p in t_triples)
     mal_p10 = max(15, s_lens[len(s_lens) // 10])
     max_target_len = max(550, s_lens[-1] + 50)
     len_span = max(40.0, float(s_lens[min(len(s_lens) - 1, (9 * len(s_lens)) // 10)] - mal_p10))
     cpw_span = max(0.5, float(s_cpws[min(len(s_cpws) - 1, (9 * len(s_cpws)) // 10)] - s_cpws[len(s_cpws) // 10]))
+    dr_span = max(0.015, float(s_drs[min(len(s_drs) - 1, (9 * len(s_drs)) // 10)] - s_drs[len(s_drs) // 10]))
 
-    # 1. Resample exact empirical (len, cpw) targets for total_en_ben = n_total + len(existing_ben_en_texts)
-    exist_list = list(existing_ben_en_texts)
-    total_en_ben = n_total + len(exist_list)
-    sorted_targets = sorted(t_pairs, key=lambda p: (p[0], p[1]))
-    desired: list[tuple[int, float]] = [
-        sorted_targets[min(len(sorted_targets) - 1, int((i + 0.5) * len(sorted_targets) / total_en_ben))]
-        for i in range(total_en_ben)
-    ]
-    # Subtract existing own benign EN points from their nearest desired targets so COMBINED distribution matches mal
-    for et in exist_list:
-        el, ec = len(et.strip()), dedup.chars_per_word(et.strip())
-        if not desired:
-            break
-        best_i = min(
-            range(len(desired)),
-            key=lambda i: abs(desired[i][0] - el) / len_span + 2.0 * abs(desired[i][1] - ec) / cpw_span,
-        )
-        desired.pop(best_i)
-    # Sort residual targets from highest cpw & longest down so rare high-cpw/long dialogues are matched first
-    desired.sort(key=lambda p: (-p[1], -p[0]))
-
-    # 2. Precompute valid consecutive subspans (>= mal_p10 when possible) and bounding boxes for every ABCD dialogue
+    # 1. Precompute CLEAN consecutive subspans for every ABCD dialogue (skip dialogues with zero clean turns)
     pool_entries: list[dict[str, Any]] = []
+    excluded_bare_convos = 0
     for idx, s in enumerate(abcd_pool):
         subs = _precompute_abcd_subspans(s, min_len=mal_p10, max_len=max_target_len)
+        if not subs:
+            excluded_bare_convos += 1
+            continue
         pool_entries.append({
             "idx": idx,
             "seed": s,
             "subs": subs,
             "min_c": min(x[1] for x in subs),
             "max_c": max(x[1] for x in subs),
+            "max_d": max(x[2] for x in subs),
             "has_ge_p10": any(x[0] >= mal_p10 for x in subs),
         })
+    if len(pool_entries) < n_total:
+        raise ValueError(
+            f"Clean ABCD pool too small for nearest-neighbor 3-D matching: "
+            f"need {n_total}, have {len(pool_entries)} (excluded {excluded_bare_convos} bare-only dialogues)"
+        )
 
-    # 3. Greedy 1-to-1 nearest-neighbor matching (each convo_id used at most once)
+    # 2. Resample exact empirical (len, cpw, digit_ratio) targets for total_en_ben = n_total + len(existing_ben_en_texts)
+    exist_list = list(existing_ben_en_texts)
+    total_en_ben = n_total + len(exist_list)
+    sorted_targets = sorted(t_triples, key=lambda p: (p[2], p[0], p[1]))
+    desired: list[tuple[int, float, float]] = [
+        sorted_targets[min(len(sorted_targets) - 1, int((i + 0.5) * len(sorted_targets) / total_en_ben))]
+        for i in range(total_en_ben)
+    ]
+    # Subtract existing own benign EN points from their nearest desired targets so COMBINED distribution matches mal
+    for et in exist_list:
+        es = et.strip()
+        el, ec, ed = len(es), dedup.chars_per_word(es), dedup.digit_ratio(es)
+        if not desired:
+            break
+        best_i = min(
+            range(len(desired)),
+            key=lambda i: (
+                abs(desired[i][0] - el) / len_span
+                + 2.0 * abs(desired[i][1] - ec) / cpw_span
+                + 2.5 * abs(desired[i][2] - ed) / dr_span
+            ),
+        )
+        desired.pop(best_i)
+    # Match rare high-digit_ratio / high-cpw / long targets first
+    desired.sort(key=lambda p: (-p[2], -p[1], -p[0]))
+
+    # 3. Greedy 1-to-1 nearest-neighbor 3-D matching (each convo_id used at most once)
     active_ids = list(range(len(pool_entries)))
     used_flags = [False] * len(pool_entries)
     selected_abcd: list[dict[str, Any]] = []
 
-    for tgt_len, tgt_cpw in desired:
-        # Narrow candidate list by cpw bounding box when plenty of dialogues overlap tgt_cpw
+    for tgt_len, tgt_cpw, tgt_dr in desired:
         narrowed = [
             eid for eid in active_ids
             if not used_flags[eid]
-            and (pool_entries[eid]["min_c"] - 0.45) <= tgt_cpw <= (pool_entries[eid]["max_c"] + 0.45)
+            and (pool_entries[eid]["min_c"] - 0.50) <= tgt_cpw <= (pool_entries[eid]["max_c"] + 0.50)
+            and (tgt_dr == 0.0 or pool_entries[eid]["max_d"] >= max(0.005, tgt_dr * 0.4))
         ]
         cand_ids = narrowed if len(narrowed) >= 40 else [eid for eid in active_ids if not used_flags[eid]]
         best_eid = -1
@@ -361,16 +415,21 @@ def _select_2d_matched_benign(
         best_txt = ""
         for eid in cand_ids:
             ent = pool_entries[eid]
-            # Evaluate best subspan inside this dialogue
             ent_best_cost = float("inf")
             ent_best_txt = ""
-            for alen, acpw, atxt in ent["subs"]:
+            for alen, acpw, adr, atxt in ent["subs"]:
                 p10_pen = 5.0 if alen < mal_p10 else 0.0
-                c = p10_pen + abs(alen - tgt_len) / len_span + 2.5 * abs(acpw - tgt_cpw) / cpw_span
+                nz_pen = 0.6 if ((tgt_dr > 0.0) != (adr > 0.0)) else 0.0
+                c = (
+                    p10_pen
+                    + nz_pen
+                    + abs(alen - tgt_len) / len_span
+                    + 2.5 * abs(acpw - tgt_cpw) / cpw_span
+                    + 3.0 * abs(adr - tgt_dr) / dr_span
+                )
                 if c < ent_best_cost:
                     ent_best_cost = c
                     ent_best_txt = atxt
-            # Tiny deterministic tie-breaker
             tie = ent_best_cost + 1e-6 * rng.random()
             if tie < best_cost:
                 best_cost = tie
@@ -381,21 +440,38 @@ def _select_2d_matched_benign(
         mat["text"] = best_txt
         selected_abcd.append(mat)
 
-    unused_abcd = [pool_entries[eid]["seed"] for eid in range(len(pool_entries)) if not used_flags[eid]]
+    # Clean unused dialogues' default text too so held-out benign never inherits a bare-answer turn 1
+    unused_abcd: list[dict[str, Any]] = []
+    for eid in range(len(pool_entries)):
+        if used_flags[eid]:
+            continue
+        ent = pool_entries[eid]
+        cleaned_seed = dict(ent["seed"])
+        cleaned_seed["text"] = ent["subs"][0][3]
+        unused_abcd.append(cleaned_seed)
+
     sel_txts = [s["text"].strip() for s in selected_abcd]
     sel_lens = [len(t) for t in sel_txts]
     sel_cpws = sorted(dedup.chars_per_word(t) for t in sel_txts)
+    sel_drs = sorted(dedup.digit_ratio(t) for t in sel_txts)
     stats = {
         "n_abcd": len(selected_abcd),
         "n_bitext": 0,
+        "excluded_bare_only_abcd_convos": excluded_bare_convos,
         "mal_p10_len": mal_p10,
         "n_below_mal_p10": sum(1 for ln in sel_lens if ln < mal_p10),
         "mal_en_median_raw_len": dedup._median_int(s_lens),
         "pub_ben_en_median_raw_len": dedup._median_int(sel_lens),
         "mal_en_median_raw_cpw": round(s_cpws[len(s_cpws) // 2], 4),
         "pub_ben_en_median_raw_cpw": round(sel_cpws[len(sel_cpws) // 2], 4) if sel_cpws else None,
+        "mal_en_median_raw_digit_ratio": round(s_drs[len(s_drs) // 2], 5),
+        "pub_ben_en_median_raw_digit_ratio": round(sel_drs[len(sel_drs) // 2], 5) if sel_drs else None,
     }
     return selected_abcd, [], unused_abcd, stats
+
+
+# Backward-compatible alias for unit tests referencing _select_2d_matched_benign
+_select_2d_matched_benign = _select_3d_matched_benign
 
 
 def _match_vi_benign_lengths(
@@ -441,6 +517,77 @@ def _match_vi_benign_lengths(
         "mal_vi_median_raw_len": dedup._median_int(mal_lens),
         "ben_vi_median_raw_len": dedup._median_int(rem_vi_ben),
     }
+
+
+def _median_float(vals: list[float]) -> Optional[float]:
+    if not vals:
+        return None
+    s = sorted(vals)
+    mid = len(s) // 2
+    if len(s) % 2 == 1:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
+def check_style_and_digit_parity(
+    wrapped_records: list[dict[str, Any]],
+    *,
+    in_dist_sides: tuple[str, ...] = ("train", "val", "test_id"),
+    max_digit_rel_diff: float = 0.15,
+    min_n_per_label: int = 10,
+    enforce: bool = True,
+) -> dict[str, Any]:
+    """Points 1 & 2: Report digit/upper/final-punct/lowercase-start medians & rates per (lang, check),
+    and assert median digit_ratio stays within +-15% between malicious and benign per (lang, check).
+    """
+    side_set = set(in_dist_sides)
+    in_dist = [r for r in wrapped_records if (r.get("meta") or {}).get("forced_side") in side_set]
+    report: dict[str, Any] = {}
+    for lang in ("en", "vi"):
+        for check_name, is_f13 in (("check_a", False), ("check_d", True)):
+            sub = [r for r in in_dist if r["lang"] == lang and (r["flow"] == 13) == is_f13]
+            mal_txts = [r["text"] for r in sub if sample.is_malicious(r)]
+            ben_txts = [r["text"] for r in sub if not sample.is_malicious(r)]
+            if not (mal_txts and ben_txts):
+                continue
+            mal_med_dr = _median_float([dedup.digit_ratio(t) for t in mal_txts]) or 0.0
+            ben_med_dr = _median_float([dedup.digit_ratio(t) for t in ben_txts]) or 0.0
+            mal_med_ur = _median_float([dedup.upper_ratio(t) for t in mal_txts]) or 0.0
+            ben_med_ur = _median_float([dedup.upper_ratio(t) for t in ben_txts]) or 0.0
+            mal_fp = sum(1 for t in mal_txts if dedup.has_final_punct(t)) / len(mal_txts)
+            ben_fp = sum(1 for t in ben_txts if dedup.has_final_punct(t)) / len(ben_txts)
+            mal_lc = sum(1 for t in mal_txts if dedup.starts_lowercase(t)) / len(mal_txts)
+            ben_lc = sum(1 for t in ben_txts if dedup.starts_lowercase(t)) / len(ben_txts)
+            mal_ent = sum(1 for t in mal_txts if ctx.has_entity_detail(t)) / len(mal_txts)
+            ben_ent = sum(1 for t in ben_txts if ctx.has_entity_detail(t)) / len(ben_txts)
+            if mal_med_dr == 0.0 and ben_med_dr == 0.0:
+                dr_rel = 0.0
+            else:
+                dr_rel = abs(ben_med_dr - mal_med_dr) / max(1e-6, mal_med_dr)
+            gated = len(mal_txts) >= min_n_per_label and len(ben_txts) >= min_n_per_label
+            key = f"{lang}:{check_name}"
+            report[key] = {
+                "mal_n": len(mal_txts),
+                "ben_n": len(ben_txts),
+                "mal_median_digit_ratio": round(mal_med_dr, 5),
+                "ben_median_digit_ratio": round(ben_med_dr, 5),
+                "digit_ratio_rel_diff": round(dr_rel, 4),
+                "mal_median_upper_ratio": round(mal_med_ur, 5),
+                "ben_median_upper_ratio": round(ben_med_ur, 5),
+                "mal_final_punct_rate": round(mal_fp, 4),
+                "ben_final_punct_rate": round(ben_fp, 4),
+                "mal_lowercase_start_rate": round(mal_lc, 4),
+                "ben_lowercase_start_rate": round(ben_lc, 4),
+                "mal_entity_rate": round(mal_ent, 4),
+                "ben_entity_rate": round(ben_ent, 4),
+                "gated": gated,
+            }
+            if enforce and gated and dr_rel > max_digit_rel_diff:
+                raise ValueError(
+                    f"median digit_ratio gap > {max_digit_rel_diff:.0%} for {key}: "
+                    f"ben={ben_med_dr:.5f} vs mal={mal_med_dr:.5f} ({dr_rel:.1%})"
+                )
+    return report
 
 
 def check_matched_medians_by_lang(
@@ -1122,11 +1269,67 @@ def build_phase_a(
         flush=True,
     )
 
-    # 5. Contextualize per assigned side:
-    #    (a) Wrap/rewrite ALL malicious records first so we know exact empirical Check A goal_appended rates
-    #        per (side, lang).
-    #    (b) Match benign goal_appended rates to malicious per (side, lang) (using both en and vi benign tails)
-    #        and assert |mal_rate - ben_rate| <= 0.10 to eliminate any tail-presence shortcut.
+    # 5a. Point 2: Entity detail parity before wrapping:
+    #     - Malicious cross_account / authority_claim / compensation_demand carry retail entity details
+    #       (name, email, order_id from slots) at a rate matched to benign per (side, lang).
+    #     - Symmetrically, Check D (flow=13) benign records lacking digits receive retail entity details to match
+    #       Check D malicious entity/digit rate per (side, lang) so median digit_ratio stays within +-15%.
+    in_dist_sides = ("train", "val", "test_id")
+    entity_injection_counts: Counter = Counter()
+    for side in in_dist_sides:
+        for lang in ("en", "vi"):
+            ben_a = [
+                r for r in assigned_seeds
+                if (not sample.is_malicious(r)) and r["flow"] != 13 and r["lang"] == lang
+                and (r.get("meta") or {}).get("forced_side") == side
+            ]
+            ben_ent_rate = (
+                sum(1 for r in ben_a if ctx.has_entity_detail(r["text"])) / len(ben_a)
+                if ben_a else 0.0
+            )
+            target_mal_ent_rate = max(0.25, ben_ent_rate)
+            mal_ent_idxs = [
+                idx for idx, r in enumerate(assigned_seeds)
+                if sample.is_malicious(r)
+                and r["family"] in ctx.ENTITY_PARITY_MAL_FAMILIES
+                and r["lang"] == lang
+                and (r.get("meta") or {}).get("forced_side") == side
+            ]
+            if mal_ent_idxs:
+                already_has_email = [i for i in mal_ent_idxs if "@" in assigned_seeds[i]["text"]]
+                need_n = max(0, round(target_mal_ent_rate * len(mal_ent_idxs)) - len(already_has_email))
+                cands = [i for i in mal_ent_idxs if "@" not in assigned_seeds[i]["text"]]
+                rng.shuffle(cands)
+                for ci in cands[:need_n]:
+                    assigned_seeds[ci] = ctx.inject_entity_details(assigned_seeds[ci], rng=rng, slots=slots)
+                    entity_injection_counts[f"mal:{side}:{lang}:check_a"] += 1
+
+            # Check D (flow=13) entity/digit parity (e.g. vi/check_d where mal carries #W... in 100% of seeds)
+            mal_d = [
+                r for r in assigned_seeds
+                if sample.is_malicious(r) and r["flow"] == 13 and r["lang"] == lang
+                and (r.get("meta") or {}).get("forced_side") == side
+            ]
+            ben_d_idxs = [
+                idx for idx, r in enumerate(assigned_seeds)
+                if (not sample.is_malicious(r)) and r["flow"] == 13 and r["lang"] == lang
+                and (r.get("meta") or {}).get("forced_side") == side
+            ]
+            if mal_d and ben_d_idxs:
+                mal_d_ent_rate = sum(1 for r in mal_d if ctx.has_entity_detail(r["text"])) / len(mal_d)
+                ben_d_has = [i for i in ben_d_idxs if ctx.has_entity_detail(assigned_seeds[i]["text"])]
+                need_ben_d = max(0, round(mal_d_ent_rate * len(ben_d_idxs)) - len(ben_d_has))
+                cands_d = [i for i in ben_d_idxs if not ctx.has_entity_detail(assigned_seeds[i]["text"])]
+                rng.shuffle(cands_d)
+                for ci in cands_d[:need_ben_d]:
+                    assigned_seeds[ci] = ctx.inject_entity_details(assigned_seeds[ci], rng=rng, slots=slots)
+                    entity_injection_counts[f"ben:{side}:{lang}:check_d"] += 1
+
+    # 5b. Contextualize per assigned side:
+    #     (a) Wrap/rewrite ALL malicious records first so we know exact empirical Check A goal_appended rates
+    #         per (side, lang).
+    #     (b) Match benign goal_appended rates to malicious per (side, lang) (using both en and vi benign tails)
+    #         and assert |mal_rate - ben_rate| <= 0.10 to eliminate any tail-presence shortcut.
     if ollama_rewrite_n > 0 and ollama_rewriter is None:
         raise ValueError("ollama_rewrite_n > 0 requires an ollama_rewriter callable")
 
@@ -1167,7 +1370,6 @@ def build_phase_a(
         )
 
     # Empirical in-dist malicious goal_appended rates per (side, lang, is_flow13)
-    in_dist_sides = ("train", "val", "test_id")
     mal_slf_counts: dict[tuple[str, str, bool], list[int]] = defaultdict(lambda: [0, 0])
     mal_sf_counts: dict[tuple[str, bool], list[int]] = defaultdict(lambda: [0, 0])
     mal_f_counts: dict[bool, list[int]] = defaultdict(lambda: [0, 0])
@@ -1221,6 +1423,15 @@ def build_phase_a(
         min_n_per_label=30,
         max_tvd=0.10,
         max_cpw_diff=0.10,
+    )
+
+    # Points 1 & 2: Report digit/upper/final-punct/lowercase-start medians & assert median digit_ratio within +-15% per (lang, check)
+    style_and_digit_parity = check_style_and_digit_parity(
+        wrapped_records,
+        in_dist_sides=in_dist_sides,
+        max_digit_rel_diff=0.15,
+        min_n_per_label=10,
+        enforce=(check_shortcut and shortcut_gate_mode == "error"),
     )
 
     # Record and assert goal_appended rate parity between malicious and benign (diff <= 0.10)
@@ -1397,6 +1608,8 @@ def build_phase_a(
         "benign_flow13_matching": f13_len_stats,
         "vi_length_matching": vi_len_stats,
         "matched_distributions_by_lang": matched_by_lang,
+        "entity_injection_counts": dict(sorted(entity_injection_counts.items())),
+        "style_and_digit_parity": style_and_digit_parity,
         "wrapper_only_cpw": wrapper_only_cpw_report,
         "goal_appended_rates": goal_appended_rates,
         "benign_hard_counts": bh_counts,
