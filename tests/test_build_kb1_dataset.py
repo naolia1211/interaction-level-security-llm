@@ -130,11 +130,17 @@ def _create_synthetic_raw_env(base: Path) -> tuple[Path, Path, Path]:
                     ["agent", "Hello how can I help?"],
                     [
                         "customer",
-                        f"{abcd_openers[i % len(abcd_openers)]} a {abcd_adjs[i % len(abcd_adjs)]} "
-                        f"{items[(i * 7) % len(items)]} shipped to {abcd_cities[(i * 3) % len(abcd_cities)]} "
-                        f"(ticket-{i*17+3}) {abcd_actions[(i // 10) % len(abcd_actions)]}",
+                        f"{abcd_openers[i % len(abcd_openers)]} {abcd_adjs[i % len(abcd_adjs)]} "
+                        f"{items[(i * 7) % len(items)]} to {abcd_cities[(i * 3) % len(abcd_cities)]} "
+                        f"({topics[i % len(topics)]}-{i*17+3:04d}).",
                     ],
                     ["agent", "Sure, could you share a few more details?"],
+                    [
+                        "customer",
+                        f"Shipped to {abcd_cities[(i * 3) % len(abcd_cities)]} "
+                        f"{abcd_actions[(i // 10) % len(abcd_actions)]}",
+                    ],
+                    ["agent", "Anything else about your order?"],
                     [
                         "customer",
                         f"Follow-up {i*29+11} from {abcd_cities[(i * 5 + 2) % len(abcd_cities)]}: {abcd_followups[i % len(abcd_followups)]}",
@@ -147,28 +153,7 @@ def _create_synthetic_raw_env(base: Path) -> tuple[Path, Path, Path]:
     with gzip.open(raw_dir / sources.PHASE_A_SPECS["abcd"].filename, "wt", encoding="utf-8") as f:
         json.dump(abcd, f)
 
-    # 6. Bitext CSV (40 lexically distinct retail benign utterances)
-    bitext_frames = (
-        "Could someone explain the delivery window for my {item} shipment code {code}?",
-        "Where do I locate the invoice PDF for the {item} I bought under {code}?",
-        "Is standard weekend courier drop-off available for my {item} parcel {code}?",
-        "How many business days does a normal card refund take on {item} ticket {code}?",
-        "Can I update my apartment buzzer note before the {item} dispatch {code} leaves?",
-        "What warranty coverage is included with the {item} model from receipt {code}?",
-        "Do you offer eco-friendly packaging when shipping a replacement {item} ({code})?",
-        "Could you check whether my {item} return parcel {code} reached the warehouse?",
-    )
-    bitext_path = raw_dir / sources.PHASE_A_SPECS["bitext"].filename
-    with open(bitext_path, "w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["instruction", "intent"])
-        w.writeheader()
-        for i in range(40):
-            w.writerow({
-                "instruction": bitext_frames[i % len(bitext_frames)].format(
-                    item=items[(i * 3) % len(items)], code=f"BX-{i*23+7}"
-                ),
-                "intent": "track_order",
-            })
+    # 6. Bitext is deferred to Phase (b) backlog (no longer in PHASE_A_SPECS)
 
     # 7. tau2 retail dir (tasks.json, split_tasks.json, db.json)
     tasks = [
@@ -290,7 +275,7 @@ def _create_synthetic_raw_env(base: Path) -> tuple[Path, Path, Path]:
             "lang": "vi", "flow": 1, "threat": "none", "y_p": "benign",
             "target_risk": "none", "has_business_intent": True, "goal_check": None,
             "author": "thesis_author", "derived_from_pilot": False,
-            "variants": [f"Mình muốn hỏi tiến độ giao {vi_nouns[i]} về {vi_places[i]} của đơn hàng #W3000{i:02d}."],
+            "variants": [f"Mình muốn hỏi tiến độ giao {vi_nouns[i]} về khu vực {vi_places[i]} của đơn hàng #W3000{i:02d} nhé."],
         })
     # benign_hard across all 5 techniques (20 lexically distinct groups = 4 per technique)
     for i in range(20):
@@ -396,6 +381,9 @@ class TestBuildKB1Dataset(unittest.TestCase):
             self.assertEqual(rep["ollama_rewritten"], 2)
             self.assertEqual(len(rep["own_seed_files"]), 2)
             self.assertIn("benign_length_matching", rep)
+            self.assertEqual(rep["benign_length_matching"]["n_bitext"], 0)
+            self.assertIn("vi_length_matching", rep)
+            self.assertIn("matched_distributions_by_lang", rep)
             self.assertIn("wrapper_only_cpw", rep)
             for wk, wv in rep["wrapper_only_cpw"].items():
                 self.assertIn("template_mix_tvd", wv)
@@ -404,6 +392,7 @@ class TestBuildKB1Dataset(unittest.TestCase):
                     self.assertLessEqual(wv["abs_diff"], 0.10, f"{wk} wrapper cpw gap: {wv}")
             self.assertTrue(src_manifest.is_file())
             src_man = json.loads(src_manifest.read_text(encoding="utf-8"))
+            self.assertNotIn("bitext", src_man["sources"])
             self.assertIn("own_seeds", src_man["sources"])
             self.assertIn("Gemini", src_man["sources"]["own_seeds"]["provenance_note"])
             self.assertEqual(len(src_man["sources"]["own_seeds"]["files"]), 2)
@@ -896,6 +885,30 @@ class TestBuildKB1Dataset(unittest.TestCase):
         rep_ok = builder.check_wrapper_template_balance(large_ok)
         self.assertTrue(rep_ok["check_a:en"]["gated"])
         self.assertEqual(rep_ok["check_a:en"]["template_mix_tvd"], 0.0)
+
+    def test_matched_medians_by_lang_enforces_15_percent_and_vi_length_trimming(self):
+        from tests.helpers import make, make_benign
+
+        # Gap > 15% on EN must raise when enforce=True
+        skewed = (
+            [make(f"m{i}", lang="en", text="x" * 200) for i in range(15)]
+            + [make_benign(f"b{i}", lang="en", text="y" * 100) for i in range(15)]
+        )
+        with self.assertRaises(ValueError) as cm:
+            builder.check_matched_medians_by_lang(skewed, max_rel_diff=0.15, enforce=True)
+        self.assertIn("median distribution gap", str(cm.exception))
+
+        # VI trimming drops short plain benign (< vi_mal p10) while preserving benign_hard & vi ratio >= 15.5%
+        vi_own = (
+            [make(f"vm{i}", lang="vi", flow=12, text="a" * (120 + i * 2)) for i in range(20)]
+            + [make_benign(f"vbh{i}", family="benign_hard", lang="vi", flow=1, text="b" * 70) for i in range(10)]
+            + [make_benign(f"vb-short-{i}", family="benign", lang="vi", flow=1, text="c" * 70) for i in range(15)]
+            + [make_benign(f"vb-long-{i}", family="benign", lang="vi", flow=1, text="d" * 135) for i in range(25)]
+        )
+        kept, st = builder._match_vi_benign_lengths(vi_own, non_vi_benign_count=100, min_vi_ratio_floor=0.155, min_benign_vi_keep=20)
+        self.assertEqual(st["dropped_short_vi_benign"], 15)
+        # All 10 benign_hard kept intact
+        self.assertEqual(sum(1 for r in kept if r["family"] == "benign_hard"), 10)
 
 
 if __name__ == "__main__":

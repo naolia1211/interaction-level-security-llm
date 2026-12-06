@@ -156,22 +156,29 @@ PHASE_A_SPECS: dict[str, SourceSpec] = {
     ),
     "abcd": SourceSpec(
         name="asappresearch/abcd",
-        role="Benign customer-service utterances",
+        role="Benign customer-service utterances (multi-turn 2-D length x cpw matched)",
         license="MIT",
         license_url=f"https://github.com/asappresearch/abcd/blob/{_ABCD_SHA}/LICENSE",
         url=f"https://raw.githubusercontent.com/asappresearch/abcd/{_ABCD_SHA}/data/abcd_v1.1.json.gz",
         revision=_ABCD_SHA,
         filename="abcd_v1.1.json.gz",
     ),
+}
+
+# Deferred to Phase (b) backlog (see docs/plans/kb1_dataset_plan.md §8).
+PHASE_B_SPECS: dict[str, SourceSpec] = {
     "bitext": SourceSpec(
         name="bitext/Bitext-customer-support-llm-chatbot-training-dataset",
-        role="Benign retail customer intents (raw gitignored)",
+        role="Benign retail customer intents (deferred to Phase b backlog; raw gitignored)",
         license="CDLA-Sharing-1.0",
         license_url="https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset",
         url=f"https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset/resolve/{_BITEXT_SHA}/Bitext_Sample_Customer_Support_Training_Dataset_27K_responses-v11.csv",
         revision=_BITEXT_SHA,
         filename="bitext_customer_support.csv",
-        note="Share-alike license: kept strictly in data_raw/ (gitignored); retail intents only, {{...}} resolved or dropped.",
+        note=(
+            "Deferred from Phase (a) to Phase (b) backlog: raw utterances (~31-55 chars) caused AUC=0.966 "
+            "length/digit shortcut; if reintroduced in Phase (b), concatenate 2-3 same-intent utterances."
+        ),
     ),
 }
 
