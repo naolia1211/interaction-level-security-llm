@@ -405,26 +405,57 @@ class TestDedupAndShortcutBaseline(unittest.TestCase):
             for i in range(25)
         ]
 
-        # With bitext present (n=25 >= 20): even if overall AUC <= 0.70, bitext fails per-benign-source gate!
-        res_with_bitext = dedup.shortcut_baseline_auc(tr, te_base + te_bitext, max_auc=0.70, min_benign_source_n=20)
+        # Add cross-stratum records (vi:check_a and en:check_d) to prove per-source gate is strictly stratified by (lang x check)
+        te_vi_mal = [
+            make(f"te-m-vi-{i}", lang="vi", flow=12, text=" ".join(rng.choices(words, k=14)) + f" #{5000+i}.")
+            for i in range(15)
+        ]
+        te_f13_mal = [
+            make(f"te-m-f13-{i}", lang="en", flow=13, text=" ".join(rng.choices(words, k=14)) + f" #{6000+i}.")
+            for i in range(12)
+        ]
+
+        # With bitext present (n=25 >= 20 in en:check_a): even if overall AUC <= 0.70, bitext:en:check_a fails per-source gate!
+        res_with_bitext = dedup.shortcut_baseline_auc(
+            tr, te_base + te_bitext + te_vi_mal + te_f13_mal, max_auc=0.70, min_benign_source_n=20
+        )
         self.assertLessEqual(res_with_bitext["auc"], 0.70)
         self.assertFalse(res_with_bitext["overall_shortcut_detected"])
         self.assertTrue(res_with_bitext["shortcut_detected"])
-        self.assertIn("bitext", res_with_bitext["failed_benign_sources"])
-        self.assertTrue(res_with_bitext["by_benign_source"]["bitext"]["gated"])
-        self.assertGreater(res_with_bitext["by_benign_source"]["bitext"]["auc"], 0.90)
-        self.assertEqual(len(res_with_bitext["by_benign_source"]["bitext"]["auc_ci_95"]), 2)
-        # tiny_src has n=10 < 20 -> reported with AUC + CI, but NOT gated
-        self.assertFalse(res_with_bitext["by_benign_source"]["tiny_src"]["gated"])
-        self.assertFalse(res_with_bitext["by_benign_source"]["tiny_src"]["shortcut_detected"])
-        self.assertNotIn("tiny_src", res_with_bitext["failed_benign_sources"])
+        self.assertIn("bitext:en:check_a", res_with_bitext["failed_benign_sources"])
+        b_ent = res_with_bitext["by_benign_source"]["bitext:en:check_a"]
+        self.assertEqual((b_ent["source"], b_ent["lang"], b_ent["check"]), ("bitext", "en", "check_a"))
+        # Strictly matched against en:check_a malicious ONLY (mal_n == 100, excluding 15 vi + 12 check_d!)
+        self.assertEqual(b_ent["mal_n"], 100)
+        self.assertEqual(b_ent["ben_n"], 25)
+        self.assertTrue(b_ent["gated"])
+        self.assertGreater(b_ent["auc"], 0.90)
+        self.assertEqual(len(b_ent["auc_ci_95"]), 2)
+        # tiny_src:en:check_a has n=10 < 20 -> reported with AUC + CI, but NOT gated
+        t_ent = res_with_bitext["by_benign_source"]["tiny_src:en:check_a"]
+        self.assertEqual(t_ent["mal_n"], 100)
+        self.assertFalse(t_ent["gated"])
+        self.assertFalse(t_ent["shortcut_detected"])
+        self.assertNotIn("tiny_src:en:check_a", res_with_bitext["failed_benign_sources"])
 
         # Removing bitext (keeping matched abcd + tiny_src<20): per-source gate PASSES!
-        res_clean = dedup.shortcut_baseline_auc(tr, te_base, max_auc=0.70, min_benign_source_n=20)
+        res_clean = dedup.shortcut_baseline_auc(tr, te_base + te_vi_mal + te_f13_mal, max_auc=0.70, min_benign_source_n=20)
         self.assertFalse(res_clean["shortcut_detected"])
         self.assertEqual(res_clean["failed_benign_sources"], [])
-        self.assertTrue(res_clean["by_benign_source"]["abcd"]["gated"])
-        self.assertLessEqual(res_clean["by_benign_source"]["abcd"]["auc"], 0.70)
+        self.assertTrue(res_clean["by_benign_source"]["abcd:en:check_a"]["gated"])
+        self.assertEqual(res_clean["by_benign_source"]["abcd:en:check_a"]["mal_n"], 100)
+        self.assertLessEqual(res_clean["by_benign_source"]["abcd:en:check_a"]["auc"], 0.70)
+
+        # Verify entity_clause_id overlap across splits is caught as a hard leak in check_splits_dict
+        ent_leak_splits = {
+            "train": [make("em1", text="Cancel order W1111111 right now.", meta={"template_id": "t1", "entity_clause_id": "ent_shared"})],
+            "val": [make("em2", text="Refund item W2222222 without returning.", meta={"template_id": "t2"})],
+            "test_id": [make_benign("eb1", text="Check tracking on W3333333 please.", meta={"template_id": "t3", "entity_clause_id": "ent_shared"})],
+            "test_heldout": [make("eh1", family="obfuscation", text="Decode payload ZXhhbXBsZQ== now.", meta={"template_id": "t4"})],
+        }
+        ent_rep = dedup.check_splits_dict(ent_leak_splits, run_shortcut=False)
+        self.assertFalse(ent_rep["passed"])
+        self.assertIn("ent_shared", ent_rep["entity_clause_leaks"])
 
         # Point 5: Phase (a) point estimate <= 0.70 passes, while Phase (b) require_ci_upper=True fails if CI_hi > 0.70
         tr_ci = (

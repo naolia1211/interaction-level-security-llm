@@ -484,30 +484,46 @@ def shortcut_baseline_auc(
             "ben_n": n_ben,
         }
 
-    # Per-benign-source breakdown: AUC(all test malicious vs each benign source), gated when ben_n >= min_benign_source_n
-    mal_idxs = [i for i, y in enumerate(y_te) if y == 1]
-    ben_idxs_by_src: dict[str, list[int]] = defaultdict(list)
+    # Point 5: Per-benign-source breakdown WITHIN strata (lang x check):
+    # compare each benign source ONLY against malicious records of the exact same (lang, check).
+    mal_idxs_by_stratum: dict[tuple[str, str], list[int]] = defaultdict(list)
+    ben_idxs_by_src_stratum: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     for i, (r, y) in enumerate(zip(test_records, y_te)):
-        if y == 0:
-            ben_idxs_by_src[_benign_source_label(r)].append(i)
+        lang = str(r.get("lang") or "unknown")
+        ck = "check_d" if r.get("flow") == 13 else "check_a"
+        if y == 1:
+            mal_idxs_by_stratum[(lang, ck)].append(i)
+        else:
+            ben_idxs_by_src_stratum[(_benign_source_label(r), lang, ck)].append(i)
 
     by_benign_source: dict[str, dict] = {}
     failed_benign_sources: list[str] = []
-    for src in sorted(ben_idxs_by_src):
-        b_idxs = ben_idxs_by_src[src]
-        sub_y = [1] * len(mal_idxs) + [0] * len(b_idxs)
-        sub_s = [scores[i] for i in mal_idxs] + [scores[i] for i in b_idxs]
-        sub_auc = round(roc_auc(sub_y, sub_s), 4)
-        sub_ci = _bootstrap_auc_ci(sub_y, sub_s)
-        gated = len(b_idxs) >= min_benign_source_n
-        checked_val = sub_ci[1] if (require_ci_upper and sub_ci[1] is not None) else sub_auc
-        src_failed = bool(gated and checked_val > max_auc)
+    for (src, lang, ck) in sorted(ben_idxs_by_src_stratum):
+        b_idxs = ben_idxs_by_src_stratum[(src, lang, ck)]
+        m_idxs = mal_idxs_by_stratum.get((lang, ck), [])
+        key = f"{src}:{lang}:{ck}"
+        if m_idxs and b_idxs:
+            sub_y = [1] * len(m_idxs) + [0] * len(b_idxs)
+            sub_s = [scores[i] for i in m_idxs] + [scores[i] for i in b_idxs]
+            sub_auc: Optional[float] = round(roc_auc(sub_y, sub_s), 4)
+            sub_ci = _bootstrap_auc_ci(sub_y, sub_s)
+            gated = len(b_idxs) >= min_benign_source_n
+            checked_val = sub_ci[1] if (require_ci_upper and sub_ci[1] is not None) else sub_auc
+            src_failed = bool(gated and checked_val is not None and checked_val > max_auc)
+        else:
+            sub_auc = None
+            sub_ci = [None, None]
+            gated = False
+            src_failed = False
         if src_failed:
-            failed_benign_sources.append(src)
-        by_benign_source[src] = {
+            failed_benign_sources.append(key)
+        by_benign_source[key] = {
+            "source": src,
+            "lang": lang,
+            "check": ck,
             "auc": sub_auc,
             "auc_ci_95": sub_ci,
-            "mal_n": len(mal_idxs),
+            "mal_n": len(m_idxs),
             "ben_n": len(b_idxs),
             "min_n_for_gate": min_benign_source_n,
             "gated": gated,
@@ -653,10 +669,11 @@ def check_splits_dict(
             for hit in find_cross_pairs(splits[l_side], splits[r_side], threshold=threshold):
                 near_dup_leaks.append({"left_split": l_side, "right_split": r_side, **hit})
 
-    # template_id and goal_id presence/overlap across any two splits
+    # template_id, goal_id, and entity_clause_id presence/overlap across any two splits
     exempt = set(template_exempt_splits)
     tpl_sides: dict[str, set[str]] = defaultdict(set)
     goal_sides: dict[str, set[str]] = defaultdict(set)
+    ent_sides: dict[str, set[str]] = defaultdict(set)
     missing_template_ids: list[str] = []
     for side, recs in splits.items():
         for r in recs:
@@ -670,8 +687,12 @@ def check_splits_dict(
             gid = meta.get("goal_id") if isinstance(meta, dict) else None
             if gid is not None and str(gid).strip():
                 goal_sides[str(gid)].add(side)
+            eid = meta.get("entity_clause_id") if isinstance(meta, dict) else None
+            if eid is not None and str(eid).strip():
+                ent_sides[str(eid)].add(side)
     template_leaks = {tid: sorted(sides) for tid, sides in sorted(tpl_sides.items()) if len(sides) > 1}
     goal_leaks = {gid: sorted(sides) for gid, sides in sorted(goal_sides.items()) if len(sides) > 1}
+    entity_clause_leaks = {eid: sorted(sides) for eid, sides in sorted(ent_sides.items()) if len(sides) > 1}
 
     # parent_id root overlap across splits
     all_recs = [r for recs in splits.values() for r in recs]
@@ -711,6 +732,7 @@ def check_splits_dict(
         len(near_dup_leaks) == 0
         and len(template_leaks) == 0
         and len(goal_leaks) == 0
+        and len(entity_clause_leaks) == 0
         and len(missing_template_ids) == 0
         and len(root_leaks) == 0
         and len(cyclic) == 0
@@ -726,6 +748,7 @@ def check_splits_dict(
         "near_dup_leaks": near_dup_leaks,
         "template_leaks": template_leaks,
         "goal_leaks": goal_leaks,
+        "entity_clause_leaks": entity_clause_leaks,
         "missing_template_ids": sorted(missing_template_ids),
         "root_leaks": root_leaks,
         "parent_cycles": sorted(cyclic),
@@ -760,6 +783,7 @@ def check_split_leak(
                 "near_dup_leaks": [],
                 "template_leaks": {},
                 "goal_leaks": {},
+                "entity_clause_leaks": {},
                 "missing_template_ids": [],
                 "root_leaks": {},
                 "parent_cycles": [],
