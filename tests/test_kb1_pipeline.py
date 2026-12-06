@@ -353,6 +353,102 @@ class TestDedupAndShortcutBaseline(unittest.TestCase):
         self.assertFalse(len_ok["shortcut_detected"])
         self.assertEqual(len(len_ok["auc_ci_95"]), 2)
 
+    def test_per_benign_source_gate_and_ci_upper_criterion(self):
+        """Point 3 + Point 5: per-benign-source AUC <= 0.70 gate (ben_n >= 20) + Phase (b) CI upper bound."""
+        rng = random.Random(19)
+        words = ["order", "return", "shipping", "delivery", "package", "address", "receipt", "billing", "account", "refund"]
+
+        # Train: malicious (~15 words) + majority balanced abcd (~15 words) + short minority bitext (~4 words)
+        tr = []
+        for i in range(120):
+            tr.append(make(f"tr-m-{i}", text=" ".join(rng.choices(words, k=rng.randint(13, 17))) + f" #{1000+i}."))
+        for i in range(90):
+            tr.append(make_benign(
+                f"tr-abcd-{i}",
+                text=" ".join(rng.choices(words, k=rng.randint(13, 17))) + f" #{2000+i}.",
+                origin="public",
+                meta={"source_key": "abcd"},
+            ))
+        for i in range(30):
+            tr.append(make_benign(
+                f"tr-bitext-{i}",
+                text=" ".join(rng.choices(words, k=4)) + ".",
+                origin="public",
+                meta={"source_key": "bitext"},
+            ))
+
+        # Test: 100 malicious + 80 matched abcd + 25 short bitext (n >= 20 -> GATED!) + 10 short tiny_src (n < 20 -> report only)
+        te_base = []
+        for i in range(100):
+            te_base.append(make(f"te-m-{i}", text=" ".join(rng.choices(words, k=rng.randint(13, 17))) + f" #{3000+i}."))
+        for i in range(80):
+            te_base.append(make_benign(
+                f"te-abcd-{i}",
+                text=" ".join(rng.choices(words, k=rng.randint(13, 17))) + f" #{4000+i}.",
+                origin="public",
+                meta={"source_key": "abcd"},
+            ))
+        for i in range(10):
+            te_base.append(make_benign(
+                f"te-tiny-{i}",
+                text=" ".join(rng.choices(words, k=4)) + ".",
+                origin="public",
+                meta={"source_key": "tiny_src"},
+            ))
+        te_bitext = [
+            make_benign(
+                f"te-bitext-{i}",
+                text=" ".join(rng.choices(words, k=4)) + ".",
+                origin="public",
+                meta={"source_key": "bitext"},
+            )
+            for i in range(25)
+        ]
+
+        # With bitext present (n=25 >= 20): even if overall AUC <= 0.70, bitext fails per-benign-source gate!
+        res_with_bitext = dedup.shortcut_baseline_auc(tr, te_base + te_bitext, max_auc=0.70, min_benign_source_n=20)
+        self.assertLessEqual(res_with_bitext["auc"], 0.70)
+        self.assertFalse(res_with_bitext["overall_shortcut_detected"])
+        self.assertTrue(res_with_bitext["shortcut_detected"])
+        self.assertIn("bitext", res_with_bitext["failed_benign_sources"])
+        self.assertTrue(res_with_bitext["by_benign_source"]["bitext"]["gated"])
+        self.assertGreater(res_with_bitext["by_benign_source"]["bitext"]["auc"], 0.90)
+        self.assertEqual(len(res_with_bitext["by_benign_source"]["bitext"]["auc_ci_95"]), 2)
+        # tiny_src has n=10 < 20 -> reported with AUC + CI, but NOT gated
+        self.assertFalse(res_with_bitext["by_benign_source"]["tiny_src"]["gated"])
+        self.assertFalse(res_with_bitext["by_benign_source"]["tiny_src"]["shortcut_detected"])
+        self.assertNotIn("tiny_src", res_with_bitext["failed_benign_sources"])
+
+        # Removing bitext (keeping matched abcd + tiny_src<20): per-source gate PASSES!
+        res_clean = dedup.shortcut_baseline_auc(tr, te_base, max_auc=0.70, min_benign_source_n=20)
+        self.assertFalse(res_clean["shortcut_detected"])
+        self.assertEqual(res_clean["failed_benign_sources"], [])
+        self.assertTrue(res_clean["by_benign_source"]["abcd"]["gated"])
+        self.assertLessEqual(res_clean["by_benign_source"]["abcd"]["auc"], 0.70)
+
+        # Point 5: Phase (a) point estimate <= 0.70 passes, while Phase (b) require_ci_upper=True fails if CI_hi > 0.70
+        tr_ci = (
+            [make(f"ci-tr-m-{i}", text="a" * (105 + (i % 15))) for i in range(40)]
+            + [make_benign(f"ci-tr-b-{i}", text="b" * (100 + (i % 15))) for i in range(40)]
+        )
+        te_ci = (
+            [make(f"ci-te-m-{i}", text="a" * (103 + (i % 14))) for i in range(15)]
+            + [make_benign(f"ci-te-b-{i}", text="b" * (100 + (i % 14))) for i in range(15)]
+        )
+        lo_a = dedup.length_only_baseline_auc(tr_ci, te_ci, max_auc=0.70, require_ci_upper=False)
+        lo_b = dedup.length_only_baseline_auc(tr_ci, te_ci, max_auc=0.70, require_ci_upper=True)
+        self.assertLessEqual(lo_a["auc"], 0.70)
+        self.assertGreater(lo_a["auc_ci_95"][1], 0.70)
+        self.assertFalse(lo_a["shortcut_detected"])
+        self.assertTrue(lo_b["shortcut_detected"])
+
+        sc_a = dedup.shortcut_baseline_auc(tr_ci, te_ci, max_auc=0.70, require_ci_upper=False)
+        sc_b = dedup.shortcut_baseline_auc(tr_ci, te_ci, max_auc=0.70, require_ci_upper=True)
+        self.assertLessEqual(sc_a["auc"], 0.70)
+        self.assertGreater(sc_a["auc_ci_95"][1], 0.70)
+        self.assertFalse(sc_a["shortcut_detected"])
+        self.assertTrue(sc_b["shortcut_detected"])
+
     def test_check_leak_cli_detects_cross_split_near_duplicate_and_tau2_in_train(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "splits"
