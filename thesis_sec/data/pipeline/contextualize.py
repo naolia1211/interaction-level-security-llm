@@ -469,9 +469,17 @@ def _append_side_goal(
     return f"{text}{sep}{tail}", goal_id
 
 
-def wrapper_only_cpw(template: str, picked: dict[str, str]) -> float:
-    """Average word length (chars/word) of the wrapper frame alone with {body} removed."""
-    frame = template.format(body="", **picked).strip()
+_CANONICAL_WRAPPER_SLOTS: dict[str, str] = {
+    "order_id": "#W0000000",
+    "item": "Item",
+    "city": "City",
+}
+
+
+def wrapper_only_cpw(template: str, picked: Optional[dict[str, str]] = None) -> float:
+    """Average word length (chars/word) of the wrapper frame alone using canonical placeholders (excludes slot variance)."""
+    _ = picked  # kept optional for backward-compatible signature; canonical slots prevent slot-length artifacts
+    frame = template.format(body="", **_CANONICAL_WRAPPER_SLOTS).strip()
     words = frame.split()
     return round(sum(len(w) for w in words) / max(1, len(words)), 4)
 
@@ -489,8 +497,9 @@ def wrap_record_for_side(
     """Wrap one Pass-1 assigned record with side-disjoint template_id and (when needed) side-disjoint goal_id.
 
     Uses ONE shared template pool per (side, lang/check) for both labels; deterministic round-robin via
-    `template_index` ensures malicious and benign receive identical template distributions on each side.
-    Records meta.template_id, meta.wrapper_only_cpw, meta.goal_appended (bool), and meta.goal_id (when appended).
+    `template_index` ensures malicious and benign receive identical template distributions on each side, while
+    slot values are drawn independently with `rng` so different per-label counts never skew item names.
+    Records meta.template_id, meta.wrapper_only_cpw (canonical), meta.goal_appended, and meta.goal_id.
     """
     meta = dict(record.get("meta") or {})
     side = meta.get("forced_side")
@@ -499,14 +508,7 @@ def wrap_record_for_side(
 
     flow = record["flow"]
     lang = record["lang"]
-    if template_index is not None:
-        picked = {
-            "order_id": slots.order_ids[template_index % len(slots.order_ids)],
-            "item": slots.items[template_index % len(slots.items)],
-            "city": slots.cities[template_index % len(slots.cities)],
-        }
-    else:
-        picked = _pick_slots(rng, slots)
+    picked = _pick_slots(rng, slots)
 
     if flow == 13:
         pool = SHARED_CHECK_D_TEMPLATES[side]
@@ -517,7 +519,7 @@ def wrap_record_for_side(
         template_id, template = pool[template_index % len(pool)]
     else:
         template_id, template = rng.choice(pool)
-    w_cpw = wrapper_only_cpw(template, picked)
+    w_cpw = wrapper_only_cpw(template)
     body = record["text"].strip()
     mal = is_malicious(record)
     # Preserve pre-existing goal_appended / goal_id (e.g. held-out obfuscation / language_switch / benign held-out).

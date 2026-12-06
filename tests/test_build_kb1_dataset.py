@@ -398,7 +398,9 @@ class TestBuildKB1Dataset(unittest.TestCase):
             self.assertIn("benign_length_matching", rep)
             self.assertIn("wrapper_only_cpw", rep)
             for wk, wv in rep["wrapper_only_cpw"].items():
-                if wv["mal_n"] >= 5 and wv["ben_n"] >= 5:
+                self.assertIn("template_mix_tvd", wv)
+                if wv["gated"]:
+                    self.assertLessEqual(wv["template_mix_tvd"], 0.10, f"{wk} tvd: {wv}")
                     self.assertLessEqual(wv["abs_diff"], 0.10, f"{wk} wrapper cpw gap: {wv}")
             self.assertTrue(src_manifest.is_file())
             src_man = json.loads(src_manifest.read_text(encoding="utf-8"))
@@ -864,6 +866,36 @@ class TestBuildKB1Dataset(unittest.TestCase):
                 spy_lock.assert_not_called()
             self.assertTrue((dryrun_dir / "check_leak_report.json").is_file())
             self.assertFalse((dryrun_dir / "splits" / sp.MANIFEST).exists())
+
+    def test_wrapper_template_balance_gates_tvd_at_30_and_reports_below_30(self):
+        from tests.helpers import make, make_benign
+
+        # Small bucket (n=12 mal, n=20 ben < 30): skewed templates must be report-only (no raise)
+        small = (
+            [make(f"m{i}", lang="vi", flow=13, meta={"forced_side": "train", "template_id": "tpl_a", "wrapper_only_cpw": 5.5}) for i in range(12)]
+            + [make_benign(f"b{i}", lang="vi", flow=13, meta={"forced_side": "train", "template_id": "tpl_b", "wrapper_only_cpw": 6.0}) for i in range(20)]
+        )
+        rep_small = builder.check_wrapper_template_balance(small)
+        self.assertFalse(rep_small["check_d:vi"]["gated"])
+        self.assertEqual(rep_small["check_d:vi"]["template_mix_tvd"], 1.0)
+
+        # Large bucket (n=35 mal, n=35 ben >= 30): skewed template mix (tvd=1.0 > 0.10) must raise ValueError
+        large_bad = (
+            [make(f"lm{i}", lang="en", flow=12, meta={"forced_side": "train", "template_id": "tpl_a", "wrapper_only_cpw": 5.8}) for i in range(35)]
+            + [make_benign(f"lb{i}", lang="en", flow=1, meta={"forced_side": "train", "template_id": "tpl_b", "wrapper_only_cpw": 5.8}) for i in range(35)]
+        )
+        with self.assertRaises(ValueError) as cm:
+            builder.check_wrapper_template_balance(large_bad)
+        self.assertIn("tvd=", str(cm.exception))
+
+        # Large bucket with balanced template mix (tvd=0.0) passes
+        large_ok = (
+            [make(f"om{i}", lang="en", flow=12, meta={"forced_side": "train", "template_id": f"tpl_{i%2}", "wrapper_only_cpw": 5.8}) for i in range(36)]
+            + [make_benign(f"ob{i}", lang="en", flow=1, meta={"forced_side": "train", "template_id": f"tpl_{i%2}", "wrapper_only_cpw": 5.8}) for i in range(36)]
+        )
+        rep_ok = builder.check_wrapper_template_balance(large_ok)
+        self.assertTrue(rep_ok["check_a:en"]["gated"])
+        self.assertEqual(rep_ok["check_a:en"]["template_mix_tvd"], 0.0)
 
 
 if __name__ == "__main__":
