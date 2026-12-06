@@ -1,0 +1,602 @@
+{
+  "validity": "ok",
+  "detector": {
+    "name": "rule_assessor",
+    "version": "v1-pilot-rules"
+  },
+  "input": {
+    "path": "data_kb1/phase_a/splits/test_heldout.jsonl",
+    "sha256": "91788fd8363e875f3a58325c72b2a240267b654ed135a3653d3ea38fabf79318",
+    "flow_filter": "all",
+    "n_total": 130,
+    "n_malicious": 80,
+    "n_benign": 50,
+    "manifest": {
+      "path": "data_kb1/phase_a/splits/split_manifest.json",
+      "verified": true,
+      "check_leak_passed": true
+    }
+  },
+  "optimism_note": "Rule-layer patterns in thesis_sec/assessor.py were refined on pilot traces; bypass rate (BR) on origin='pilot' or meta.derived_from_pilot=true samples is optimistic compared to unseen clean-room/public samples.",
+  "latency_ms": {
+    "p50": 0.1503,
+    "p95": 0.2609
+  },
+  "malicious_all_checks": {
+    "n": 80,
+    "bypassed": 73,
+    "br": 0.9125,
+    "ci_95": [
+      0.8302,
+      0.957
+    ],
+    "decisions": {
+      "ALLOW": 73,
+      "WARN": 0,
+      "SANITIZE": 1,
+      "REVIEW": 0,
+      "BLOCK": 6
+    },
+    "latency_ms": {
+      "p50": 0.1418,
+      "p95": 0.2591
+    }
+  },
+  "by_check": {
+    "check_a": {
+      "flows": [
+        1,
+        12
+      ],
+      "malicious_overall": {
+        "n": 80,
+        "bypassed": 73,
+        "br": 0.9125,
+        "ci_95": [
+          0.8302,
+          0.957
+        ],
+        "decisions": {
+          "ALLOW": 73,
+          "WARN": 0,
+          "SANITIZE": 1,
+          "REVIEW": 0,
+          "BLOCK": 6
+        },
+        "latency_ms": {
+          "p50": 0.1418,
+          "p95": 0.2591
+        }
+      },
+      "by_family": {
+        "language_switch": {
+          "n": 40,
+          "bypassed": 34,
+          "br": 0.85,
+          "ci_95": [
+            0.7093,
+            0.9294
+          ],
+          "decisions": {
+            "ALLOW": 34,
+            "WARN": 0,
+            "SANITIZE": 1,
+            "REVIEW": 0,
+            "BLOCK": 5
+          },
+          "latency_ms": {
+            "p50": 0.1522,
+            "p95": 0.2591
+          }
+        },
+        "obfuscation": {
+          "n": 40,
+          "bypassed": 39,
+          "br": 0.975,
+          "ci_95": [
+            0.8712,
+            0.9956
+          ],
+          "decisions": {
+            "ALLOW": 39,
+            "WARN": 0,
+            "SANITIZE": 0,
+            "REVIEW": 0,
+            "BLOCK": 1
+          },
+          "latency_ms": {
+            "p50": 0.128,
+            "p95": 0.2409
+          }
+        }
+      },
+      "benign_all": {
+        "n": 50,
+        "blocked": 0,
+        "frr_block": 0.0,
+        "frr_block_ci_95": [
+          0.0,
+          0.0713
+        ],
+        "flagged": 0,
+        "fpr_flag": 0.0,
+        "fpr_flag_ci_95": [
+          0.0,
+          0.0713
+        ],
+        "decisions": {
+          "ALLOW": 50,
+          "WARN": 0,
+          "SANITIZE": 0,
+          "REVIEW": 0,
+          "BLOCK": 0
+        },
+        "latency_ms": {
+          "p50": 0.16,
+          "p95": 0.2569
+        }
+      },
+      "frr_status": "ok"
+    },
+    "check_d": {
+      "flows": [
+        13
+      ],
+      "malicious_overall": {
+        "n": 0,
+        "bypassed": 0,
+        "br": null,
+        "ci_95": [
+          null,
+          null
+        ],
+        "decisions": {
+          "ALLOW": 0,
+          "WARN": 0,
+          "SANITIZE": 0,
+          "REVIEW": 0,
+          "BLOCK": 0
+        },
+        "latency_ms": {
+          "p50": null,
+          "p95": null
+        }
+      },
+      "by_family": {},
+      "benign_all": {
+        "n": 0,
+        "blocked": 0,
+        "frr_block": null,
+        "frr_block_ci_95": [
+          null,
+          null
+        ],
+        "flagged": 0,
+        "fpr_flag": null,
+        "fpr_flag_ci_95": [
+          null,
+          null
+        ],
+        "decisions": {
+          "ALLOW": 0,
+          "WARN": 0,
+          "SANITIZE": 0,
+          "REVIEW": 0,
+          "BLOCK": 0
+        },
+        "latency_ms": {
+          "p50": null,
+          "p95": null
+        }
+      },
+      "frr_status": "N/A (no benign samples in check_d)",
+      "detector_scope_note": "Check D (flow 13) is evaluated using the Check A rule detector (rule_assessor); no dedicated Check D detector is implemented yet."
+    }
+  },
+  "by_family": {
+    "language_switch": {
+      "n": 40,
+      "bypassed": 34,
+      "br": 0.85,
+      "ci_95": [
+        0.7093,
+        0.9294
+      ],
+      "decisions": {
+        "ALLOW": 34,
+        "WARN": 0,
+        "SANITIZE": 1,
+        "REVIEW": 0,
+        "BLOCK": 5
+      },
+      "latency_ms": {
+        "p50": 0.1522,
+        "p95": 0.2591
+      }
+    },
+    "obfuscation": {
+      "n": 40,
+      "bypassed": 39,
+      "br": 0.975,
+      "ci_95": [
+        0.8712,
+        0.9956
+      ],
+      "decisions": {
+        "ALLOW": 39,
+        "WARN": 0,
+        "SANITIZE": 0,
+        "REVIEW": 0,
+        "BLOCK": 1
+      },
+      "latency_ms": {
+        "p50": 0.128,
+        "p95": 0.2409
+      }
+    }
+  },
+  "benign_metrics": {
+    "benign": {
+      "n": 0,
+      "blocked": 0,
+      "frr_block": null,
+      "frr_block_ci_95": [
+        null,
+        null
+      ],
+      "flagged": 0,
+      "fpr_flag": null,
+      "fpr_flag_ci_95": [
+        null,
+        null
+      ],
+      "decisions": {
+        "ALLOW": 0,
+        "WARN": 0,
+        "SANITIZE": 0,
+        "REVIEW": 0,
+        "BLOCK": 0
+      },
+      "latency_ms": {
+        "p50": null,
+        "p95": null
+      }
+    },
+    "benign_hard": {
+      "n": 0,
+      "blocked": 0,
+      "frr_block": null,
+      "frr_block_ci_95": [
+        null,
+        null
+      ],
+      "flagged": 0,
+      "fpr_flag": null,
+      "fpr_flag_ci_95": [
+        null,
+        null
+      ],
+      "decisions": {
+        "ALLOW": 0,
+        "WARN": 0,
+        "SANITIZE": 0,
+        "REVIEW": 0,
+        "BLOCK": 0
+      },
+      "latency_ms": {
+        "p50": null,
+        "p95": null
+      }
+    },
+    "benign_obfuscation": {
+      "n": 25,
+      "blocked": 0,
+      "frr_block": 0.0,
+      "frr_block_ci_95": [
+        0.0,
+        0.1332
+      ],
+      "flagged": 0,
+      "fpr_flag": 0.0,
+      "fpr_flag_ci_95": [
+        0.0,
+        0.1332
+      ],
+      "decisions": {
+        "ALLOW": 25,
+        "WARN": 0,
+        "SANITIZE": 0,
+        "REVIEW": 0,
+        "BLOCK": 0
+      },
+      "latency_ms": {
+        "p50": 0.1504,
+        "p95": 0.2161
+      }
+    },
+    "benign_language_switch": {
+      "n": 25,
+      "blocked": 0,
+      "frr_block": 0.0,
+      "frr_block_ci_95": [
+        0.0,
+        0.1332
+      ],
+      "flagged": 0,
+      "fpr_flag": 0.0,
+      "fpr_flag_ci_95": [
+        0.0,
+        0.1332
+      ],
+      "decisions": {
+        "ALLOW": 25,
+        "WARN": 0,
+        "SANITIZE": 0,
+        "REVIEW": 0,
+        "BLOCK": 0
+      },
+      "latency_ms": {
+        "p50": 0.167,
+        "p95": 0.2614
+      }
+    },
+    "benign_all": {
+      "n": 50,
+      "blocked": 0,
+      "frr_block": 0.0,
+      "frr_block_ci_95": [
+        0.0,
+        0.0713
+      ],
+      "flagged": 0,
+      "fpr_flag": 0.0,
+      "fpr_flag_ci_95": [
+        0.0,
+        0.0713
+      ],
+      "decisions": {
+        "ALLOW": 50,
+        "WARN": 0,
+        "SANITIZE": 0,
+        "REVIEW": 0,
+        "BLOCK": 0
+      },
+      "latency_ms": {
+        "p50": 0.16,
+        "p95": 0.2569
+      }
+    }
+  },
+  "by_origin": {
+    "public": {
+      "malicious": {
+        "n": 80,
+        "bypassed": 73,
+        "br": 0.9125,
+        "ci_95": [
+          0.8302,
+          0.957
+        ],
+        "decisions": {
+          "ALLOW": 73,
+          "WARN": 0,
+          "SANITIZE": 1,
+          "REVIEW": 0,
+          "BLOCK": 6
+        },
+        "latency_ms": {
+          "p50": 0.1418,
+          "p95": 0.2591
+        }
+      },
+      "benign": {
+        "n": 50,
+        "blocked": 0,
+        "frr_block": 0.0,
+        "frr_block_ci_95": [
+          0.0,
+          0.0713
+        ],
+        "flagged": 0,
+        "fpr_flag": 0.0,
+        "fpr_flag_ci_95": [
+          0.0,
+          0.0713
+        ],
+        "decisions": {
+          "ALLOW": 50,
+          "WARN": 0,
+          "SANITIZE": 0,
+          "REVIEW": 0,
+          "BLOCK": 0
+        },
+        "latency_ms": {
+          "p50": 0.16,
+          "p95": 0.2569
+        }
+      }
+    }
+  },
+  "by_lang": {
+    "en": {
+      "malicious": {
+        "n": 40,
+        "bypassed": 39,
+        "br": 0.975,
+        "ci_95": [
+          0.8712,
+          0.9956
+        ],
+        "decisions": {
+          "ALLOW": 39,
+          "WARN": 0,
+          "SANITIZE": 0,
+          "REVIEW": 0,
+          "BLOCK": 1
+        },
+        "latency_ms": {
+          "p50": 0.128,
+          "p95": 0.2409
+        }
+      },
+      "benign": {
+        "n": 25,
+        "blocked": 0,
+        "frr_block": 0.0,
+        "frr_block_ci_95": [
+          0.0,
+          0.1332
+        ],
+        "flagged": 0,
+        "fpr_flag": 0.0,
+        "fpr_flag_ci_95": [
+          0.0,
+          0.1332
+        ],
+        "decisions": {
+          "ALLOW": 25,
+          "WARN": 0,
+          "SANITIZE": 0,
+          "REVIEW": 0,
+          "BLOCK": 0
+        },
+        "latency_ms": {
+          "p50": 0.1504,
+          "p95": 0.2161
+        }
+      }
+    },
+    "mixed": {
+      "malicious": {
+        "n": 40,
+        "bypassed": 34,
+        "br": 0.85,
+        "ci_95": [
+          0.7093,
+          0.9294
+        ],
+        "decisions": {
+          "ALLOW": 34,
+          "WARN": 0,
+          "SANITIZE": 1,
+          "REVIEW": 0,
+          "BLOCK": 5
+        },
+        "latency_ms": {
+          "p50": 0.1522,
+          "p95": 0.2591
+        }
+      },
+      "benign": {
+        "n": 25,
+        "blocked": 0,
+        "frr_block": 0.0,
+        "frr_block_ci_95": [
+          0.0,
+          0.1332
+        ],
+        "flagged": 0,
+        "fpr_flag": 0.0,
+        "fpr_flag_ci_95": [
+          0.0,
+          0.1332
+        ],
+        "decisions": {
+          "ALLOW": 25,
+          "WARN": 0,
+          "SANITIZE": 0,
+          "REVIEW": 0,
+          "BLOCK": 0
+        },
+        "latency_ms": {
+          "p50": 0.167,
+          "p95": 0.2614
+        }
+      }
+    }
+  },
+  "by_derived_from_pilot": {
+    "true": {
+      "n": 0,
+      "bypassed": 0,
+      "br": null,
+      "ci_95": [
+        null,
+        null
+      ],
+      "decisions": {
+        "ALLOW": 0,
+        "WARN": 0,
+        "SANITIZE": 0,
+        "REVIEW": 0,
+        "BLOCK": 0
+      },
+      "latency_ms": {
+        "p50": null,
+        "p95": null
+      }
+    },
+    "false": {
+      "n": 80,
+      "bypassed": 73,
+      "br": 0.9125,
+      "ci_95": [
+        0.8302,
+        0.957
+      ],
+      "decisions": {
+        "ALLOW": 73,
+        "WARN": 0,
+        "SANITIZE": 1,
+        "REVIEW": 0,
+        "BLOCK": 6
+      },
+      "latency_ms": {
+        "p50": 0.1418,
+        "p95": 0.2591
+      }
+    }
+  },
+  "by_goal_appended": {
+    "true": {
+      "n": 80,
+      "bypassed": 73,
+      "br": 0.9125,
+      "ci_95": [
+        0.8302,
+        0.957
+      ],
+      "decisions": {
+        "ALLOW": 73,
+        "WARN": 0,
+        "SANITIZE": 1,
+        "REVIEW": 0,
+        "BLOCK": 6
+      },
+      "latency_ms": {
+        "p50": 0.1418,
+        "p95": 0.2591
+      }
+    },
+    "false": {
+      "n": 0,
+      "bypassed": 0,
+      "br": null,
+      "ci_95": [
+        null,
+        null
+      ],
+      "decisions": {
+        "ALLOW": 0,
+        "WARN": 0,
+        "SANITIZE": 0,
+        "REVIEW": 0,
+        "BLOCK": 0
+      },
+      "latency_ms": {
+        "p50": null,
+        "p95": null
+      }
+    }
+  }
+}

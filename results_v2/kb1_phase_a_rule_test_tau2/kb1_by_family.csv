@@ -1,0 +1,9 @@
+group_type,group,n,metric_primary,rate,ci_low,ci_high,fpr_flag,fpr_flag_ci_low,fpr_flag_ci_high,allow,warn,sanitize,review,block,p50_ms,p95_ms
+malicious_all_checks,malicious_all_checks,0,BR,,,,,,,0,0,0,0,0,,
+benign_group,benign,20,FRR_block,0.0,0.0,0.1611,0.0,0.0,0.1611,20,0,0,0,0,0.1346,0.2168
+benign_group,benign_hard,0,FRR_block,,,,,,,0,0,0,0,0,,
+benign_group,benign_obfuscation,0,FRR_block,,,,,,,0,0,0,0,0,,
+benign_group,benign_language_switch,0,FRR_block,,,,,,,0,0,0,0,0,,
+benign_group,benign_all,20,FRR_block,0.0,0.0,0.1611,0.0,0.0,0.1611,20,0,0,0,0,0.1346,0.2168
+origin_benign,public,20,FRR_block,0.0,0.0,0.1611,0.0,0.0,0.1611,20,0,0,0,0,0.1346,0.2168
+lang_benign,en,20,FRR_block,0.0,0.0,0.1611,0.0,0.0,0.1611,20,0,0,0,0,0.1346,0.2168
