@@ -744,6 +744,63 @@ class TestBuildKB1Dataset(unittest.TestCase):
                 )
             self.assertIn("failed after 3 retries", str(cm.exception))
 
+    def test_check_leak_runs_before_lock_and_vi_balance_warn_never_downgrades_shortcut_gate(self):
+        """Point 2 + Point 4: failed check-leak writes check_leak_report.json, leaves NO split_manifest.json,
+        and --vi-balance warn never downgrades shortcut/length gate."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            raw_dir, own_path, tau2_dir = _create_synthetic_raw_env(base)
+            dryrun_dir = base / "phase_a_dryrun"
+
+            def fake_tau2_rewriter(prompt: str) -> tuple[str, str]:
+                order_id = prompt.split("#")[1].split()[0]
+                return f"Hi support, I received order #{order_id} and would like to exchange my item.", "qwen3:4b@0edcdef34593eac1:ctx4096"
+
+            quotas = {
+                "instruction_override": 20, "role_play": 20, "policy_probe": 20,
+                "payload_in_field": 20, "obfuscation_seeds": 20, "language_switch_seeds": 20,
+                "benign_obfuscation_seeds": 20, "benign_language_switch_seeds": 20,
+                "benign_abcd": 30, "benign_bitext": 30,
+            }
+
+            # CLI must reject --shortcut-gate warn on real phase_a out_dir
+            with self.assertRaises(SystemExit) as cm_cli:
+                builder.main(["--out-dir", str(builder.DEFAULT_PHASE_A_OUT), "--shortcut-gate", "warn"])
+            self.assertNotEqual(cm_cli.exception.code, 0)
+
+            # Force a shortcut failure (AUC=0.85 > 0.70) while passing vi_balance_mode='warn'
+            fake_fail_report = {
+                "split_dir": str(dryrun_dir / "splits"),
+                "threshold": 0.8,
+                "lock_error": None,
+                "splits": {},
+                "near_dup_leaks": [],
+                "template_leaks": {},
+                "goal_leaks": {},
+                "missing_template_ids": [],
+                "root_leaks": {},
+                "parent_cycles": [],
+                "tau2_in_train_val": [],
+                "shortcut_baseline": {"auc": 0.85, "max_auc": 0.70, "shortcut_detected": True},
+                "length_only_baseline": {"auc": 0.60, "max_auc": 0.70, "shortcut_detected": False},
+                "passed": False,
+            }
+            with mock.patch.object(dedup, "check_splits_dict", return_value=fake_fail_report), \
+                 mock.patch.object(sp, "write_pass2_split", wraps=sp.write_pass2_split) as spy_lock:
+                with self.assertRaises(RuntimeError) as cm_fail:
+                    builder.build_phase_a(
+                        raw_dir=raw_dir, own_seeds_path=own_path, tau2_retail_dir=tau2_dir,
+                        out_dir=dryrun_dir, sources_manifest_path=dryrun_dir / "sources_manifest.json",
+                        quotas=quotas, ollama_rewrite_n=0, tau2_rewriter=fake_tau2_rewriter,
+                        gold_size=100, check_shortcut=True,
+                        vi_balance_mode="warn", shortcut_gate_mode="error",
+                        allowed_warn_out_dir=dryrun_dir,
+                    )
+                self.assertIn("no split_manifest written", str(cm_fail.exception))
+                spy_lock.assert_not_called()
+            self.assertTrue((dryrun_dir / "check_leak_report.json").is_file())
+            self.assertFalse((dryrun_dir / "splits" / sp.MANIFEST).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

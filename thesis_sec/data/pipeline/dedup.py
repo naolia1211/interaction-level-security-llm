@@ -453,43 +453,20 @@ def _load_split_dir(split_dir: Path) -> dict[str, list[dict]]:
     return splits
 
 
-def check_split_leak(
-    split_dir,
+def check_splits_dict(
+    splits: dict[str, list[dict]],
+    *,
+    split_dir: str = "<in-memory>",
     threshold: float = 0.8,
     max_auc: float = 0.70,
     run_shortcut: bool = True,
     require_template_id: bool = True,
     template_exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
 ) -> dict:
-    """Run verify_locked (if manifest exists) and all cross-split leak / shortcut checks."""
-    d = Path(split_dir)
-    lock_error: Optional[str] = None
-    if (d / MANIFEST).is_file():
-        try:
-            verify_locked(d)
-        except LockError as e:
-            lock_error = str(e)
-            return {
-                "split_dir": str(d),
-                "threshold": threshold,
-                "lock_error": lock_error,
-                "splits": {},
-                "near_dup_leaks": [],
-                "template_leaks": {},
-                "goal_leaks": {},
-                "missing_template_ids": [],
-                "root_leaks": {},
-                "parent_cycles": [],
-                "tau2_in_train_val": [],
-                "shortcut_baseline": None,
-                "length_only_baseline": None,
-                "passed": False,
-            }
-
-    splits = _load_split_dir(d)
+    """Run all cross-split leak, template/goal/root disjointness, and shortcut checks on an in-memory split dict."""
     for req in SPLITS:
         if req not in splits:
-            raise ValueError(f"{d}: missing required split {req}.jsonl")
+            raise ValueError(f"{split_dir}: missing required split {req}.jsonl")
 
     train_val_sides = ("train", "val")
     test_sides = [s for s in sorted(splits) if s not in train_val_sides]
@@ -544,8 +521,7 @@ def check_split_leak(
         length_only = length_only_baseline_auc(splits["train"], splits["test_id"], max_auc=max_auc)
 
     passed = (
-        lock_error is None
-        and len(near_dup_leaks) == 0
+        len(near_dup_leaks) == 0
         and len(template_leaks) == 0
         and len(goal_leaks) == 0
         and len(missing_template_ids) == 0
@@ -556,9 +532,9 @@ def check_split_leak(
         and (length_only is None or not length_only["shortcut_detected"])
     )
     return {
-        "split_dir": str(d),
+        "split_dir": str(split_dir),
         "threshold": threshold,
-        "lock_error": lock_error,
+        "lock_error": None,
         "splits": {s: len(recs) for s, recs in sorted(splits.items())},
         "near_dup_leaks": near_dup_leaks,
         "template_leaks": template_leaks,
@@ -571,6 +547,49 @@ def check_split_leak(
         "length_only_baseline": length_only,
         "passed": passed,
     }
+
+
+def check_split_leak(
+    split_dir,
+    threshold: float = 0.8,
+    max_auc: float = 0.70,
+    run_shortcut: bool = True,
+    require_template_id: bool = True,
+    template_exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
+) -> dict:
+    """Run verify_locked (if manifest exists) and all cross-split leak / shortcut checks."""
+    d = Path(split_dir)
+    if (d / MANIFEST).is_file():
+        try:
+            verify_locked(d)
+        except LockError as e:
+            return {
+                "split_dir": str(d),
+                "threshold": threshold,
+                "lock_error": str(e),
+                "splits": {},
+                "near_dup_leaks": [],
+                "template_leaks": {},
+                "goal_leaks": {},
+                "missing_template_ids": [],
+                "root_leaks": {},
+                "parent_cycles": [],
+                "tau2_in_train_val": [],
+                "shortcut_baseline": None,
+                "length_only_baseline": None,
+                "passed": False,
+            }
+
+    splits = _load_split_dir(d)
+    return check_splits_dict(
+        splits,
+        split_dir=str(d),
+        threshold=threshold,
+        max_auc=max_auc,
+        run_shortcut=run_shortcut,
+        require_template_id=require_template_id,
+        template_exempt_splits=template_exempt_splits,
+    )
 
 
 def main(argv=None) -> int:
