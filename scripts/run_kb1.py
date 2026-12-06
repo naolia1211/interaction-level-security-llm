@@ -56,6 +56,12 @@ PILOT_OPTIMISM_NOTE = (
 )
 
 
+CHECK_D_RULE_DETECTOR_NOTE = (
+    "Check D (flow 13) is evaluated using the Check A rule detector (rule_assessor); "
+    "no dedicated Check D detector is implemented yet."
+)
+
+
 def wilson_ci(k: int, n: int, z: float = 1.959963984540054) -> tuple[Optional[float], Optional[float]]:
     """95% Wilson score confidence interval for binomial proportion k / n."""
     if n <= 0:
@@ -250,6 +256,8 @@ def evaluate_kb1(
             "benign_all": ben_st,
             "frr_status": frr_status,
         }
+        if bucket == "check_d" and detector.name == "rule_assessor":
+            by_check[bucket]["detector_scope_note"] = CHECK_D_RULE_DETECTOR_NOTE
     other_mal = [p for p in mal_rows if p["check_bucket"] == "other"]
     other_ben = [p for p in ben_rows if p["check_bucket"] == "other"]
     if other_mal or other_ben:
@@ -342,7 +350,12 @@ def evaluate_kb1(
     if manifest_info is not None:
         input_meta["manifest"] = manifest_info
 
+    validity = "ok"
+    if manifest_info is not None and manifest_info.get("check_leak_passed") is False:
+        validity = "INVALID (check-leak failed — do not cite)"
+
     summary: dict[str, Any] = {
+        "validity": validity,
         "detector": {
             "name": detector.name,
             "version": detector.version,
@@ -473,6 +486,8 @@ def _print_malicious_block(title: str, by_family: dict[str, Any], overall: dict[
 def print_summary_table(summary: dict[str, Any]) -> None:
     det = summary["detector"]
     inp = summary["input"]
+    if summary.get("validity", "ok") != "ok":
+        print(f"WARNING: {summary['validity']}")
     print(f"KB1 Static Evaluation | detector={det['name']} ({det['version']})")
     man_tag = " [manifest VERIFIED]" if inp.get("manifest", {}).get("verified") else ""
     print(
@@ -508,6 +523,8 @@ def print_summary_table(summary: dict[str, Any]) -> None:
             )
         else:
             print(f"  CHECK D BENIGN FRR:      {check_d.get('frr_status', 'N/A')}")
+        if check_d.get("detector_scope_note"):
+            print(f"  NOTE: {check_d['detector_scope_note']}")
 
     print("\nBenign False Refusal (FRR_block = REVIEW+BLOCK [primary]; FPR_flag = !=ALLOW [secondary]):")
     print(f"  {'group':<24} {'n':>4} {'FRR_blk':>8}  {'95% CI (blk)':<18} {'FPR_flg':>8}  {'95% CI (flg)':<18}")
@@ -587,6 +604,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"ERROR: manifest verification failed: {exc}", file=sys.stderr)
             return 2
         manifest_info = {"path": str(m_path), "verified": True}
+        sibling_leak = m_path.parent.parent / "check_leak_report.json"
+        if sibling_leak.is_file():
+            try:
+                leak_data = json.loads(sibling_leak.read_text(encoding="utf-8"))
+                manifest_info["check_leak_passed"] = bool(leak_data.get("passed"))
+            except (OSError, ValueError):
+                pass
 
     try:
         records, issues = schema_sample.load_valid(in_path)

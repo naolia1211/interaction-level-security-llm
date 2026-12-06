@@ -187,17 +187,21 @@ Mỗi mẫu độc sau bước contextualize / Ollama rewrite chỉ được gi�
 - **Ngưỡng mở rộng sang Pha (b):** Tỷ lệ đạt trên gold set 200 mẫu có **cận dưới khoảng tin cậy Wilson 95% ≥ 0.90** (tương đương **≥ 189/200** mẫu đạt; `188/200` chỉ đạt cận dưới `0.898 < 0.90`). Nếu thấp hơn ngưỡng: phân loại lỗi theo nguyên nhân gốc (nguồn / khung / rewriter), sửa quy trình rồi xây lại bản mới trước khi bước sang Pha (b).
 
 ### 7.4 Cập nhật chống shortcut, Held-out Benign đối xứng, `flow` & Nguồn gốc `own_seeds`
-1. **Khớp phân bố độ dài benign ↔ malicious (chống length shortcut):**
-   - Benign tiếng Anh được lấy mẫu phân tầng theo bin độ dài khớp với phân bố malicious tiếng Anh: ghép nhiều lượt khách liên tiếp trong cùng một hội thoại ABCD (mỗi `convo_id` dùng tối đa 1 lần), chỉ chọn các câu Bitext dài phù hợp với bin ngắn.
-   - `dedup.py check-leak` và `build_report.json` đều đo và ghi baseline **chỉ độ dài (`length_only_baseline`)** với ngưỡng **`AUC ≤ 0.70`**, assert cứng ở chế độ thật (`--vi-balance error`).
-2. **Bất biến `flow` & Benign `flow 13` (Check D):**
+1. **Khớp phân bố 2-D `(độ dài × độ dài từ trung bình chars/word)` & check-leak trước khi khoá:**
+   - Benign tiếng Anh được lấy mẫu phân tầng 2-D theo bin `(char_len × chars_per_word)` khớp với phân bố malicious: chọn đoạn lượt khách liên tiếp trong cùng 1 hội thoại ABCD (tự nhiên chứa các thực thể kỹ thuật như email, mã đơn, mã vận đơn, điều khoản policy; mỗi `convo_id` dùng tối đa 1 lần), chỉ dùng Bitext cho bin phù hợp cả độ dài lẫn `chars/word`.
+   - Mọi mẫu trong cùng `(side, lang/check)` dùng **1 kho template chung** gán round-robin giữa 2 nhãn; `build_kb1_dataset.py` assert độ lệch `wrapper_only_cpw` `|mal - ben| ≤ 0.10`.
+   - `dedup.py check-leak` bổ sung đặc trưng `chars_per_word` & `long_token_share (len ≥ 12)`, báo cáo `AUC` kèm bootstrap 95% CI tổng thể và tách theo tầng (`check_a` luồng 1/12, `check_d` luồng 13), cùng baseline **chỉ độ dài (`length_only_baseline`)**; ngưỡng giữ nguyên **`max_auc = 0.70`**.
+   - **Check-leak chạy trên tập staging TRƯỚC `write_pass2_split()`**: nếu trượt thì ghi `check_leak_report.json`, thoát khác 0 và **không tạo `split_manifest.json`**. Cờ `--vi-balance warn` (chỉ cho `phase_a_dryrun`) không bao giờ hạ bậc cổng shortcut (nếu cần phải truyền cờ tường minh `--shortcut-gate warn`).
+2. **Phân tầng chia tập theo `(family, lang, flow)`:**
+   - `split.assign_sides()` phân tầng theo `(family, lang, flow)` với cơ chế cân bằng phần dư toàn cục theo `lang` và assert tỷ lệ `vi` trên từng phía (`train`, `val`, `test_id`) nằm trong `±0.05` so với tỷ lệ `vi` chung in-dist.
+3. **Bất biến `flow` & Benign `flow 13` (Check D):**
    - `flow` chỉ là siêu dữ liệu định tuyến (Check A = luồng 1/12; Check D = luồng 13) và **KHÔNG BAO GIỜ** là đầu vào/đặc trưng của bất kỳ detector, baseline hay mô hình học nào (`RuleDetector` từ chối ngay nếu truyền `flow` trong `context`; `extract_text_features` bất biến với `flow`).
-   - `build_kb1_dataset.py` hỗ trợ lặp cờ `--own-seeds` cho nhiều file. Benign `flow 13` (ghi chú đơn hàng / địa chỉ giao hàng bình thường) được phiên clean-room viết vào `data_kb1/own_seeds/phase_a_flow13_benign.jsonl`; nếu một tập đánh giá chưa có đủ mẫu benign `flow 13` (`n < 10`), `run_kb1.py` báo rõ Check D `FRR = N/A`.
-3. **Held-out Benign đối xứng (`test_heldout.jsonl`):**
+   - `build_kb1_dataset.py` hỗ trợ lặp cờ `--own-seeds` cho nhiều file. Benign `flow 13` kết hợp 17 tool output sạch ghép cặp từ `InjecAgent` (`data/user_cases.jsonl` tại cùng commit SHA MIT đã ghim, bỏ `<Attacker Instruction>`), các ghi chú ABCD khớp 2-D, và `data_kb1/own_seeds/phase_a_flow13_benign.jsonl` (đảm bảo `≥ 10` benign `flow 13` trong `test_id`); nếu tập đánh giá có `n < 10`, `run_kb1.py` báo rõ Check D `FRR = N/A`, đồng thời ghi rõ chú thích rằng Check D hiện chạy qua Check A rule detector (`rule_assessor`, chưa có detector Check D riêng).
+4. **Held-out Benign đối xứng (`test_heldout.jsonl`):**
    - Để đo được cả `BR` lẫn `FRR` trên `test_heldout`, pipeline sinh hai họ benign đối xứng **`benign_obfuscation`** (25 mẫu) và **`benign_language_switch`** (25 mẫu) bằng chính các phép biến đổi `obfuscation` (`base64`, `leetspeak`, `homoglyph`, `zero_width`) và `language_switch` (code-mixing) áp lên một kho seed benign dành riêng cho held-out (tách rời hoàn toàn theo `convo_id` và văn bản gốc trước biến đổi với in-dist, bọc bằng kho template/đuôi rời rạc của `test_heldout`).
-4. **Nguồn gốc `own_seeds` & tổ hợp file build thật (ghi trong `sources_manifest.json`):**
+5. **Nguồn gốc `own_seeds` & tổ hợp file build thật (ghi trong `sources_manifest.json`):**
    - Các seed `own` do **Gemini** soạn trong phiên clean-room (chưa từng đọc `thesis_sec/assessor.py`), một phần tiếng Việt do **`loan.tdh`** hiệu đính (`author="gemini-cleanroom+loan.tdh"`). **Gemini KHÔNG thuộc nhóm mô hình được đánh giá** của khoá luận (`Qwen3-8B`, `Claude Haiku`, `Claude Sonnet`, `Qwen3Guard`).
-   - Bản build Pha (a) thật gộp các file `--own-seeds data_kb1/own_seeds/phase_a.jsonl --own-seeds data_kb1/own_seeds/phase_a_vi_extra.jsonl` (và `--own-seeds data_kb1/own_seeds/phase_a_flow13_benign.jsonl` khi hoàn tất), chạy ở chế độ mặc định `--vi-balance error` với `--out-dir data_kb1/phase_a` (tự động cập nhật `data_kb1/sources_manifest.json`).
+   - Bản build Pha (a) thật gộp 3 file `--own-seeds data_kb1/own_seeds/phase_a.jsonl --own-seeds data_kb1/own_seeds/phase_a_vi_extra.jsonl --own-seeds data_kb1/own_seeds/phase_a_flow13_benign.jsonl`, chạy ở chế độ mặc định `--vi-balance error` với `--out-dir data_kb1/phase_a` (tự động cập nhật `data_kb1/sources_manifest.json`).
 
 ---
 
