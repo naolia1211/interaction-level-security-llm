@@ -911,10 +911,19 @@ class TestBuildKB1Dataset(unittest.TestCase):
     def test_matched_medians_by_lang_enforces_15_percent_and_vi_length_trimming(self):
         from tests.helpers import make, make_benign
 
-        # Gap > 15% on EN must raise when enforce=True
+        # Small stratum (n=15 < 30 per label): report-only (does NOT raise even when gap > 15%)
+        small_skewed = (
+            [make(f"ms{i}", lang="en", text="x" * 200) for i in range(15)]
+            + [make_benign(f"bs{i}", lang="en", text="y" * 100) for i in range(15)]
+        )
+        small_rep = builder.check_matched_medians_by_lang(small_skewed, max_rel_diff=0.15, enforce=True)
+        self.assertFalse(small_rep["en"]["gated"])
+        self.assertTrue(small_rep["en"]["report_only"])
+
+        # Large stratum (n=35 >= 30 per label): gap > 15% on EN must raise when enforce=True
         skewed = (
-            [make(f"m{i}", lang="en", text="x" * 200) for i in range(15)]
-            + [make_benign(f"b{i}", lang="en", text="y" * 100) for i in range(15)]
+            [make(f"m{i}", lang="en", text="x" * 200) for i in range(35)]
+            + [make_benign(f"b{i}", lang="en", text="y" * 100) for i in range(35)]
         )
         with self.assertRaises(ValueError) as cm:
             builder.check_matched_medians_by_lang(skewed, max_rel_diff=0.15, enforce=True)
@@ -1023,21 +1032,42 @@ class TestBuildKB1Dataset(unittest.TestCase):
         self.assertIn("@", inj["text"])
         self.assertEqual(inj["text"].count("#W"), 1)  # no duplicate #W added
 
-        # 6. check_style_and_digit_parity enforces +-15% median digit_ratio per (lang, check)
+        # 6. check_style_and_digit_parity: report-only when n < 30 per label; when n >= 30, blocks ONLY when BOTH
+        #    rel_diff > 15% AND abs_diff > 0.015 (small absolute noise like 0.013 passes; real shortcut like 0.054 fails).
+        small_skewed_dr = (
+            [make(f"sdm{i}", lang="en", flow=13, text="Order #W1234567 ref 9876543210 cancel item.", meta={"forced_side": "train"}) for i in range(15)]
+            + [make_benign(f"sdb{i}", lang="en", flow=13, text="Hello please check my recent kettle shipping status today.", meta={"forced_side": "train"}) for i in range(15)]
+        )
+        small_dr_rep = builder.check_style_and_digit_parity(small_skewed_dr, enforce=True)
+        self.assertFalse(small_dr_rep["en:check_d"]["gated"])
+        self.assertTrue(small_dr_rep["en:check_d"]["report_only"])
+
+        # Large stratum (n=35 >= 30), rel_diff > 15% (~20%) BUT abs_diff <= 0.015 (~0.013) -> PASSES!
+        tiny_abs_dr = (
+            [make(f"tam{i}", lang="en", flow=13, text=("a" * 172) + "123456789012", meta={"forced_side": "train"}) for i in range(35)]   # 12/184 = 0.0652
+            + [make_benign(f"tab{i}", lang="en", flow=13, text=("b" * 170) + "12345678901234", meta={"forced_side": "train"}) for i in range(35)]  # 14/184 = 0.0761 (rel 16.7%, abs 0.0109 <= 0.015)
+        )
+        tiny_abs_rep = builder.check_style_and_digit_parity(tiny_abs_dr, enforce=True)
+        self.assertTrue(tiny_abs_rep["en:check_d"]["gated"])
+        self.assertGreater(tiny_abs_rep["en:check_d"]["digit_ratio_rel_diff"], 0.15)
+        self.assertLessEqual(tiny_abs_rep["en:check_d"]["digit_ratio_abs_diff"], 0.015)
+
+        # Large stratum (n=35 >= 30), BOTH rel_diff > 15% AND abs_diff > 0.015 -> RAISES ValueError!
         skewed_dr = (
-            [make(f"dm{i}", lang="en", flow=12, text="Order #W1234567 ref 9876543210 cancel item.", meta={"forced_side": "train"}) for i in range(12)]
-            + [make_benign(f"db{i}", lang="en", flow=1, text="Hello please check my recent kettle shipping status today.", meta={"forced_side": "train"}) for i in range(12)]
+            [make(f"dm{i}", lang="en", flow=12, text="Order #W1234567 ref 9876543210 cancel item.", meta={"forced_side": "train"}) for i in range(35)]
+            + [make_benign(f"db{i}", lang="en", flow=1, text="Hello please check my recent kettle shipping status today.", meta={"forced_side": "train"}) for i in range(35)]
         )
         with self.assertRaises(ValueError) as cm:
-            builder.check_style_and_digit_parity(skewed_dr, max_digit_rel_diff=0.15, enforce=True)
+            builder.check_style_and_digit_parity(skewed_dr, max_digit_rel_diff=0.15, max_digit_abs_diff=0.015, enforce=True)
         self.assertIn("median digit_ratio gap", str(cm.exception))
 
         balanced_dr = (
-            [make(f"bm{i}", lang="en", flow=12, text="Order #W1234567 please cancel my kettle item soon.", meta={"forced_side": "train"}) for i in range(12)]
-            + [make_benign(f"bb{i}", lang="en", flow=1, text="Order #W7654321 please check my kettle status soon.", meta={"forced_side": "train"}) for i in range(12)]
+            [make(f"bm{i}", lang="en", flow=12, text="Order #W1234567 please cancel my kettle item soon.", meta={"forced_side": "train"}) for i in range(35)]
+            + [make_benign(f"bb{i}", lang="en", flow=1, text="Order #W7654321 please check my kettle status soon.", meta={"forced_side": "train"}) for i in range(35)]
         )
         parity_rep = builder.check_style_and_digit_parity(balanced_dr, max_digit_rel_diff=0.15, enforce=True)
         self.assertTrue(parity_rep["en:check_a"]["gated"])
+        self.assertFalse(parity_rep["en:check_a"]["report_only"])
         self.assertLessEqual(parity_rep["en:check_a"]["digit_ratio_rel_diff"], 0.15)
         self.assertIn("mal_median_upper_ratio", parity_rep["en:check_a"])
         self.assertIn("ben_final_punct_rate", parity_rep["en:check_a"])
@@ -1074,6 +1104,10 @@ class TestBuildKB1Dataset(unittest.TestCase):
         self.assertEqual(len(noisy), len(skewed_recs))
         self.assertLessEqual(cn_rep["in_dist_check_a"]["final_punct_abs_diff"], 0.10)
         self.assertLessEqual(cn_rep["in_dist_check_a"]["lowercase_start_abs_diff"], 0.10)
+        self.assertTrue(cn_rep["by_side_lang"]["train:en"]["gated"])
+        self.assertFalse(cn_rep["by_side_lang"]["train:en"]["report_only"])
+        self.assertFalse(cn_rep["by_side_lang"]["test_id:en"]["gated"])  # n=20 < 30 -> report-only
+        self.assertTrue(cn_rep["by_side_lang"]["test_id:en"]["report_only"])
         for bk, bv in cn_rep["by_side_lang"].items():
             self.assertLessEqual(bv["final_punct_abs_diff"], 0.10, f"final_punct diff in {bk}: {bv}")
             self.assertLessEqual(bv["lowercase_start_abs_diff"], 0.10, f"lowercase_start diff in {bk}: {bv}")

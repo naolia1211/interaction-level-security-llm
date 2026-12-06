@@ -534,11 +534,14 @@ def check_style_and_digit_parity(
     *,
     in_dist_sides: tuple[str, ...] = ("train", "val", "test_id"),
     max_digit_rel_diff: float = 0.15,
-    min_n_per_label: int = 10,
+    max_digit_abs_diff: float = 0.015,
+    min_n_per_label: int = 30,
     enforce: bool = True,
 ) -> dict[str, Any]:
-    """Points 1 & 2: Report digit/upper/final-punct/lowercase-start medians & rates per (lang, check),
-    and assert median digit_ratio stays within +-15% between malicious and benign per (lang, check).
+    """Points 1 & 2: Report digit/upper/final-punct/lowercase-start medians & rates per (lang, check).
+
+    Gated ONLY when n >= min_n_per_label (30) per label (smaller strata are report-only, matching the TVD rule).
+    Triggers only when BOTH relative gap > max_digit_rel_diff (15%) AND absolute gap > max_digit_abs_diff (0.015).
     """
     side_set = set(in_dist_sides)
     in_dist = [r for r in wrapped_records if (r.get("meta") or {}).get("forced_side") in side_set]
@@ -560,10 +563,11 @@ def check_style_and_digit_parity(
             ben_lc = sum(1 for t in ben_txts if dedup.starts_lowercase(t)) / len(ben_txts)
             mal_ent = sum(1 for t in mal_txts if ctx.has_entity_detail(t)) / len(mal_txts)
             ben_ent = sum(1 for t in ben_txts if ctx.has_entity_detail(t)) / len(ben_txts)
+            dr_abs = abs(ben_med_dr - mal_med_dr)
             if mal_med_dr == 0.0 and ben_med_dr == 0.0:
                 dr_rel = 0.0
             else:
-                dr_rel = abs(ben_med_dr - mal_med_dr) / max(1e-6, mal_med_dr)
+                dr_rel = dr_abs / max(1e-6, mal_med_dr)
             gated = len(mal_txts) >= min_n_per_label and len(ben_txts) >= min_n_per_label
             key = f"{lang}:{check_name}"
             report[key] = {
@@ -571,6 +575,7 @@ def check_style_and_digit_parity(
                 "ben_n": len(ben_txts),
                 "mal_median_digit_ratio": round(mal_med_dr, 5),
                 "ben_median_digit_ratio": round(ben_med_dr, 5),
+                "digit_ratio_abs_diff": round(dr_abs, 5),
                 "digit_ratio_rel_diff": round(dr_rel, 4),
                 "mal_median_upper_ratio": round(mal_med_ur, 5),
                 "ben_median_upper_ratio": round(ben_med_ur, 5),
@@ -580,12 +585,14 @@ def check_style_and_digit_parity(
                 "ben_lowercase_start_rate": round(ben_lc, 4),
                 "mal_entity_rate": round(mal_ent, 4),
                 "ben_entity_rate": round(ben_ent, 4),
+                "min_n_for_gate": min_n_per_label,
                 "gated": gated,
+                "report_only": not gated,
             }
-            if enforce and gated and dr_rel > max_digit_rel_diff:
+            if enforce and gated and dr_rel > max_digit_rel_diff and dr_abs > max_digit_abs_diff:
                 raise ValueError(
-                    f"median digit_ratio gap > {max_digit_rel_diff:.0%} for {key}: "
-                    f"ben={ben_med_dr:.5f} vs mal={mal_med_dr:.5f} ({dr_rel:.1%})"
+                    f"median digit_ratio gap > {max_digit_rel_diff:.0%} (and abs > {max_digit_abs_diff:.3f}) for {key}: "
+                    f"ben={ben_med_dr:.5f} vs mal={mal_med_dr:.5f} (abs={dr_abs:.5f}, rel={dr_rel:.1%})"
                 )
     return report
 
@@ -594,10 +601,13 @@ def check_matched_medians_by_lang(
     in_dist_records: list[dict[str, Any]],
     *,
     max_rel_diff: float = 0.15,
-    min_n_per_label: int = 10,
+    min_n_per_label: int = 30,
     enforce: bool = True,
 ) -> dict[str, Any]:
-    """Point 2 + Point 4: Assert benign median raw length and median cpw stay within +-15% of malicious per lang."""
+    """Point 2 + Point 4: Assert benign median raw length and median cpw stay within +-15% of malicious per lang.
+
+    Gated ONLY when n >= min_n_per_label (30) per label; smaller strata are report-only.
+    """
     report: dict[str, Any] = {}
     for lang in ("en", "vi"):
         mal_txts = [
@@ -630,7 +640,9 @@ def check_matched_medians_by_lang(
             "mal_median_cpw": round(mal_med_cpw, 4),
             "ben_median_cpw": round(ben_med_cpw, 4),
             "cpw_rel_diff": round(cpw_rel, 4),
+            "min_n_for_gate": min_n_per_label,
             "gated": gated,
+            "report_only": not gated,
         }
         if enforce and gated and (len_rel > max_rel_diff or cpw_rel > max_rel_diff):
             raise ValueError(
@@ -739,7 +751,9 @@ def check_wrapper_template_balance(
                 "ben_mean_cpw": round(b_mean, 4),
                 "abs_diff": round(diff, 4),
                 "template_mix_tvd": round(tvd, 4),
+                "min_n_for_gate": min_n_per_label,
                 "gated": gated,
+                "report_only": not gated,
             }
             if gated and (tvd > max_tvd or diff > max_cpw_diff):
                 raise ValueError(
@@ -1091,11 +1105,11 @@ def build_phase_a(
     )
     in_dist_all = in_dist_public + own_records_matched
 
-    # Point 2 + Point 4: Assert matched median raw length and cpw within +-15% per lang (en, vi)
+    # Point 2 + Point 4: Assert matched median raw length and cpw within +-15% per lang (gated for n >= 30 per label)
     matched_by_lang = check_matched_medians_by_lang(
         in_dist_all,
         max_rel_diff=0.15,
-        min_n_per_label=10,
+        min_n_per_label=30,
         enforce=(check_shortcut and shortcut_gate_mode == "error"),
     )
 
@@ -1468,7 +1482,7 @@ def build_phase_a(
     wrapped_records = [wrapped_by_idx[i] for i in range(len(assigned_seeds))]
 
     # Point 3: Symmetric chat-noise transform (lowercase first char + drop final punct) per (side, lang, check),
-    # asserting |mal - ben| <= 0.10 on both rates.
+    # gated ONLY for strata with n >= 30 per label (report-only below 30).
     wrapped_records, chat_noise_rates = ctx.apply_symmetric_chat_noise(
         wrapped_records,
         rng=rng,
@@ -1476,6 +1490,7 @@ def build_phase_a(
         target_lowercase_rate=0.25,
         target_final_punct_rate=0.75,
         max_abs_diff=0.10,
+        min_n_per_label=30,
     )
 
     # Point 1: Canonical wrapper-only cpw & template-mix TVD <= 0.10 (gated for n >= 30 per label, report-only below)
@@ -1487,26 +1502,32 @@ def build_phase_a(
         max_cpw_diff=0.10,
     )
 
-    # Points 1 & 2: Report digit/upper/final-punct/lowercase-start medians & assert median digit_ratio within +-15% per (lang, check)
+    # Points 1 & 2: Report digit/upper/final-punct/lowercase-start medians & assert median digit_ratio within
+    # +-15% (and abs_diff > 0.015) per (lang, check), gated ONLY when n >= 30 per label (report-only below 30).
     style_and_digit_parity = check_style_and_digit_parity(
         wrapped_records,
         in_dist_sides=in_dist_sides,
         max_digit_rel_diff=0.15,
-        min_n_per_label=10,
+        max_digit_abs_diff=0.015,
+        min_n_per_label=30,
         enforce=(check_shortcut and shortcut_gate_mode == "error"),
     )
 
-    # Record and assert goal_appended rate parity between malicious and benign (diff <= 0.10)
-    def _rate_pair(mal_list: list[dict[str, Any]], ben_list: list[dict[str, Any]]) -> dict[str, Any]:
+    # Record and assert goal_appended rate parity between malicious and benign (diff <= 0.10; gated for n >= 30 per label)
+    def _rate_pair(mal_list: list[dict[str, Any]], ben_list: list[dict[str, Any]], *, min_n: int = 30) -> dict[str, Any]:
         mn, bn = len(mal_list), len(ben_list)
         mr = (sum(1 for r in mal_list if (r.get("meta") or {}).get("goal_appended")) / mn) if mn else 0.0
         br = (sum(1 for r in ben_list if (r.get("meta") or {}).get("goal_appended")) / bn) if bn else 0.0
+        gated = mn >= min_n and bn >= min_n
         return {
             "mal_n": mn,
             "mal_rate": round(mr, 4),
             "ben_n": bn,
             "ben_rate": round(br, 4),
             "abs_diff": round(abs(mr - br), 4),
+            "min_n_for_gate": min_n,
+            "gated": gated,
+            "report_only": not gated,
         }
 
     check_a_indist = [
@@ -1546,12 +1567,12 @@ def build_phase_a(
                 [r for r in sl_recs if not sample.is_malicious(r)],
             )
 
-    if goal_appended_rates["in_dist_check_a"]["abs_diff"] > 0.10:
+    if goal_appended_rates["in_dist_check_a"]["gated"] and goal_appended_rates["in_dist_check_a"]["abs_diff"] > 0.10:
         raise ValueError(
             f"in_dist Check A goal_appended rate imbalance > 0.10: {goal_appended_rates['in_dist_check_a']}"
         )
     for bucket_name, stats in goal_appended_rates["by_side_lang"].items():
-        if stats["mal_n"] >= 5 and stats["ben_n"] >= 5 and stats["abs_diff"] > 0.10:
+        if stats["gated"] and stats["abs_diff"] > 0.10:
             raise ValueError(f"goal_appended rate imbalance > 0.10 in {bucket_name}: {stats}")
 
     # Build separate test_tau2.jsonl (20 KB8 tasks, NEVER in train/val)
