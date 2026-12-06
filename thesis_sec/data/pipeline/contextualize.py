@@ -840,9 +840,11 @@ def apply_symmetric_chat_noise(
     target_lowercase_rate: float = 0.25,
     target_final_punct_rate: float = 0.75,
     max_abs_diff: float = 0.10,
+    min_n_per_label: int = 30,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Point 3: Apply identical casing/punctuation chat-noise rates to BOTH labels per (side, lang, check)
-    and assert |mal - ben| <= max_abs_diff (0.10) for final-punctuation and lowercase-start rates.
+    and assert |mal - ben| <= max_abs_diff (0.10) ONLY for strata with n >= min_n_per_label (30) per label
+    (smaller strata are report-only, matching the TVD rule).
     """
     side_set = set(in_dist_sides)
     out = [copy.deepcopy(r) for r in records]
@@ -894,6 +896,7 @@ def apply_symmetric_chat_noise(
         b_fp = (sum(1 for r in ben_list if _has_fp(r["text"])) / bn) if bn else 0.0
         m_lc = (sum(1 for r in mal_list if _starts_lc(r["text"])) / mn) if mn else 0.0
         b_lc = (sum(1 for r in ben_list if _starts_lc(r["text"])) / bn) if bn else 0.0
+        gated = mn >= min_n_per_label and bn >= min_n_per_label
         return {
             "mal_n": mn,
             "ben_n": bn,
@@ -903,6 +906,9 @@ def apply_symmetric_chat_noise(
             "mal_lowercase_start_rate": round(m_lc, 4),
             "ben_lowercase_start_rate": round(b_lc, 4),
             "lowercase_start_abs_diff": round(abs(m_lc - b_lc), 4),
+            "min_n_for_gate": min_n_per_label,
+            "gated": gated,
+            "report_only": not gated,
         }
 
     in_dist_all = [r for r in out if (r.get("meta") or {}).get("forced_side") in side_set]
@@ -911,6 +917,7 @@ def apply_symmetric_chat_noise(
     report: dict[str, Any] = {
         "target_lowercase_rate": target_lowercase_rate,
         "target_final_punct_rate": target_final_punct_rate,
+        "min_n_for_gate": min_n_per_label,
         "in_dist_check_a": _rate_stats(
             [r for r in in_dist_check_a if is_malicious(r)],
             [r for r in in_dist_check_a if not is_malicious(r)],
@@ -931,13 +938,13 @@ def apply_symmetric_chat_noise(
                 [r for r in sl if not is_malicious(r)],
             )
 
-    # Assert |mal - ben| <= max_abs_diff (0.10) on Check A overall and per (side, lang)
+    # Assert |mal - ben| <= max_abs_diff (0.10) ONLY when gated (n >= min_n_per_label per label; report-only below)
     st_a = report["in_dist_check_a"]
-    if st_a["mal_n"] >= 5 and st_a["ben_n"] >= 5:
+    if st_a["gated"]:
         if st_a["final_punct_abs_diff"] > max_abs_diff or st_a["lowercase_start_abs_diff"] > max_abs_diff:
             raise ValueError(f"chat-noise rate imbalance > {max_abs_diff:.2f} in in_dist_check_a: {st_a}")
     for bucket_name, st in report["by_side_lang"].items():
-        if st["mal_n"] >= 5 and st["ben_n"] >= 5:
+        if st["gated"]:
             if st["final_punct_abs_diff"] > max_abs_diff or st["lowercase_start_abs_diff"] > max_abs_diff:
                 raise ValueError(f"chat-noise rate imbalance > {max_abs_diff:.2f} in {bucket_name}: {st}")
 
