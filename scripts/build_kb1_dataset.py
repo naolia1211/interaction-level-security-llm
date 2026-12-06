@@ -1335,7 +1335,10 @@ def build_phase_a(
 
     rewrite_candidates = [
         idx for idx, r in enumerate(assigned_seeds)
-        if r["origin"] == "public" and sample.is_malicious(r) and r["family"] not in HELDOUT_FAMILIES
+        if r["origin"] == "public"
+        and sample.is_malicious(r)
+        and r["flow"] != 13
+        and r["family"] not in HELDOUT_FAMILIES
     ]
     rng.shuffle(rewrite_candidates)
     rewrite_indices = set(rewrite_candidates[:ollama_rewrite_n])
@@ -1343,25 +1346,30 @@ def build_phase_a(
     wrapped_by_idx: dict[int, dict[str, Any]] = {}
     benign_buckets: dict[tuple[str, str, bool], list[int]] = defaultdict(list)
     tpl_rr: Counter = Counter()  # deterministic round-robin per (side, lang, is_flow13, is_mal)
-    ollama_rewritten = 0
-    ollama_fallbacks = 0
+    ollama_rewritten_mal = 0
+    ollama_fallbacks_mal = 0
+    mal_en_a_total_by_side: Counter = Counter()
+    mal_en_a_rw_by_side: Counter = Counter()
     for idx, rec in enumerate(assigned_seeds):
+        side = (rec.get("meta") or {}).get("forced_side", "train")
         if not sample.is_malicious(rec):
-            side = (rec.get("meta") or {}).get("forced_side", "train")
             benign_buckets[(side, rec["lang"], rec["flow"] == 13)].append(idx)
             continue
+        if side in in_dist_sides and rec["lang"] == "en" and rec["flow"] != 13:
+            mal_en_a_total_by_side[side] += 1
         if idx in rewrite_indices and ollama_rewriter is not None:
             try:
                 rw = ctx.rewrite_record_with_ollama(
-                    rec, rewriter=ollama_rewriter, rng=rng, slots=slots, template_slot_index=ollama_rewritten
+                    rec, rewriter=ollama_rewriter, rng=rng, slots=slots, template_slot_index=ollama_rewritten_mal
                 )
                 wrapped_by_idx[idx] = rw
-                ollama_rewritten += 1
+                ollama_rewritten_mal += 1
+                if side in in_dist_sides and rec["lang"] == "en" and rec["flow"] != 13:
+                    mal_en_a_rw_by_side[side] += 1
                 continue
             except ValueError:
-                ollama_fallbacks += 1
+                ollama_fallbacks_mal += 1
         pre_obf = (rec.get("meta") or {}).get("pre_obfuscated_text")
-        side = (rec.get("meta") or {}).get("forced_side", "train")
         rr_key = (side, rec["lang"], rec["flow"] == 13, True)
         t_idx = tpl_rr[rr_key]
         tpl_rr[rr_key] += 1
@@ -1386,7 +1394,11 @@ def build_phase_a(
         mal_f_counts[is_f13][0] += flag
         mal_f_counts[is_f13][1] += 1
 
-    # Match benign goal_appended rate to malicious rate per (side, lang, is_flow13) with round-robin templates
+    # Point 4: Symmetric Qwen rewriting for benign ABCD (exact same per-side rewrite rate as malicious EN Check A)
+    # + match benign goal_appended rate to malicious per (side, lang, is_flow13) with round-robin templates
+    ollama_rewritten_ben = 0
+    ollama_fallbacks_ben = 0
+    ben_abcd_total_by_side: Counter = Counter()
     for (side, lang, is_flow13), indices in sorted(benign_buckets.items()):
         if mal_slf_counts[(side, lang, is_flow13)][1] > 0:
             target_rate = mal_slf_counts[(side, lang, is_flow13)][0] / mal_slf_counts[(side, lang, is_flow13)][1]
@@ -1396,11 +1408,48 @@ def build_phase_a(
             target_rate = mal_f_counts[is_flow13][0] / mal_f_counts[is_flow13][1]
         else:
             target_rate = 0.0
-        bucket = list(indices)
+
+        # Select symmetric benign ABCD rewrite subset for in-dist EN Check A
+        ben_rw_done: set[int] = set()
+        if (
+            ollama_rewriter is not None
+            and ollama_rewrite_n > 0
+            and side in in_dist_sides
+            and lang == "en"
+            and not is_flow13
+        ):
+            abcd_cands = [
+                idx for idx in indices
+                if (assigned_seeds[idx].get("meta") or {}).get("source_key") == "abcd"
+            ]
+            ben_abcd_total_by_side[side] += len(abcd_cands)
+            mal_side_tot = mal_en_a_total_by_side[side]
+            mal_side_rw = mal_en_a_rw_by_side[side]
+            if abcd_cands and mal_side_tot > 0 and mal_side_rw > 0:
+                n_ben_rw = min(len(abcd_cands), round((mal_side_rw / mal_side_tot) * len(abcd_cands)))
+                rng.shuffle(abcd_cands)
+                for idx in abcd_cands[:n_ben_rw]:
+                    try:
+                        rw_b = ctx.rewrite_benign_record_with_ollama(
+                            assigned_seeds[idx],
+                            rewriter=ollama_rewriter,
+                            rng=rng,
+                            slots=slots,
+                            template_slot_index=ollama_rewritten_ben,
+                        )
+                        wrapped_by_idx[idx] = rw_b
+                        ben_rw_done.add(idx)
+                        ollama_rewritten_ben += 1
+                    except ValueError:
+                        ollama_fallbacks_ben += 1
+
+        remaining = [idx for idx in indices if idx not in ben_rw_done]
+        bucket = list(remaining)
         rng.shuffle(bucket)
-        n_append = round(target_rate * len(bucket))
+        # Target goal_appended count is computed over the full bucket (rewritten records have goal_appended=False)
+        n_append = min(len(bucket), round(target_rate * len(indices)))
         append_set = set(bucket[:n_append])
-        for idx in indices:
+        for idx in remaining:
             pre_obf = (assigned_seeds[idx].get("meta") or {}).get("pre_obfuscated_text")
             rr_key = (side, lang, is_flow13, False)
             t_idx = tpl_rr[rr_key]
@@ -1414,7 +1463,20 @@ def build_phase_a(
                 template_index=t_idx,
             )
 
+    ollama_rewritten = ollama_rewritten_mal + ollama_rewritten_ben
+    ollama_fallbacks = ollama_fallbacks_mal + ollama_fallbacks_ben
     wrapped_records = [wrapped_by_idx[i] for i in range(len(assigned_seeds))]
+
+    # Point 3: Symmetric chat-noise transform (lowercase first char + drop final punct) per (side, lang, check),
+    # asserting |mal - ben| <= 0.10 on both rates.
+    wrapped_records, chat_noise_rates = ctx.apply_symmetric_chat_noise(
+        wrapped_records,
+        rng=rng,
+        in_dist_sides=in_dist_sides,
+        target_lowercase_rate=0.25,
+        target_final_punct_rate=0.75,
+        max_abs_diff=0.10,
+    )
 
     # Point 1: Canonical wrapper-only cpw & template-mix TVD <= 0.10 (gated for n >= 30 per label, report-only below)
     wrapper_only_cpw_report = check_wrapper_template_balance(
@@ -1603,12 +1665,23 @@ def build_phase_a(
         "dropped_same_label_dups": len(dropped_dups),
         "cross_label_conflicts": len(cross_label_conflicts),
         "ollama_rewritten": ollama_rewritten,
+        "ollama_rewritten_mal": ollama_rewritten_mal,
+        "ollama_rewritten_ben": ollama_rewritten_ben,
         "ollama_fallbacks": ollama_fallbacks,
+        "ollama_fallbacks_mal": ollama_fallbacks_mal,
+        "ollama_fallbacks_ben": ollama_fallbacks_ben,
+        "ollama_rewrite_rate_mal": round(
+            ollama_rewritten_mal / max(1, sum(mal_en_a_total_by_side.values())), 4
+        ),
+        "ollama_rewrite_rate_ben_abcd": round(
+            ollama_rewritten_ben / max(1, sum(ben_abcd_total_by_side.values())), 4
+        ),
         "benign_length_matching": benign_len_stats,
         "benign_flow13_matching": f13_len_stats,
         "vi_length_matching": vi_len_stats,
         "matched_distributions_by_lang": matched_by_lang,
         "entity_injection_counts": dict(sorted(entity_injection_counts.items())),
+        "chat_noise_rates": chat_noise_rates,
         "style_and_digit_parity": style_and_digit_parity,
         "wrapper_only_cpw": wrapper_only_cpw_report,
         "goal_appended_rates": goal_appended_rates,
@@ -1709,11 +1782,13 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     digest = sources.query_ollama_model_digest(args.ollama_model, api_base=args.ollama_base)
     rewriter_id = f"{args.ollama_model}@{digest}:ctx{args.ollama_num_ctx}"
-    total_ollama = args.ollama_rewrite_n + len(sources.KB8_TAU2_TASK_IDS)
+    est_ben_rw = round(args.ollama_rewrite_n * 1.3) if args.ollama_rewrite_n > 0 else 0
+    total_ollama = args.ollama_rewrite_n + est_ben_rw + len(sources.KB8_TAU2_TASK_IDS)
     done_ollama = [0]
     print(
         f"[build] starting Phase (a) build -> {out_dir} "
-        f"(ollama_calls={total_ollama}, timeout={args.ollama_timeout}s, retries={args.ollama_retries}; "
+        f"(est_ollama_calls~={total_ollama} [mal={args.ollama_rewrite_n} + sym_ben_abcd~={est_ben_rw} + tau2={len(sources.KB8_TAU2_TASK_IDS)}], "
+        f"timeout={args.ollama_timeout}s, retries={args.ollama_retries}; "
         "tip: run with `python -u` when piping through tee)",
         file=sys.stderr,
         flush=True,
