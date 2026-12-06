@@ -1603,6 +1603,7 @@ def build_phase_a(
         or len(leak_report["near_dup_leaks"]) > 0
         or len(leak_report["template_leaks"]) > 0
         or len(leak_report["goal_leaks"]) > 0
+        or len(leak_report.get("entity_clause_leaks") or {}) > 0
         or len(leak_report["missing_template_ids"]) > 0
         or len(leak_report["root_leaks"]) > 0
         or len(leak_report["parent_cycles"]) > 0
