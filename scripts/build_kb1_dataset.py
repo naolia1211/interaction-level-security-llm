@@ -494,17 +494,23 @@ def build_phase_a(
     max_auc: float = 0.70,
     force_relock: Optional[str] = None,
     vi_balance_mode: str = "error",
+    shortcut_gate_mode: str = "error",
     allowed_warn_out_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Run the full Phase (a) dataset pipeline end-to-end and return a summary report."""
     if vi_balance_mode not in ("error", "warn"):
         raise ValueError(f"vi_balance_mode must be 'error' or 'warn', got {vi_balance_mode!r}")
-    if vi_balance_mode == "warn":
-        expected_dryrun = (allowed_warn_out_dir or DEFAULT_DRYRUN_OUT).resolve()
-        if out_dir.resolve() != expected_dryrun:
-            raise ValueError(
-                f"--vi-balance warn is only allowed when --out-dir is {expected_dryrun} (got {out_dir.resolve()})"
-            )
+    if shortcut_gate_mode not in ("error", "warn"):
+        raise ValueError(f"shortcut_gate_mode must be 'error' or 'warn', got {shortcut_gate_mode!r}")
+    expected_dryrun = (allowed_warn_out_dir or DEFAULT_DRYRUN_OUT).resolve()
+    if vi_balance_mode == "warn" and out_dir.resolve() != expected_dryrun:
+        raise ValueError(
+            f"--vi-balance warn is only allowed when --out-dir is {expected_dryrun} (got {out_dir.resolve()})"
+        )
+    if shortcut_gate_mode == "warn" and out_dir.resolve() != expected_dryrun:
+        raise ValueError(
+            f"--shortcut-gate warn is only allowed when --out-dir is {expected_dryrun} (got {out_dir.resolve()})"
+        )
 
     rng = random.Random(seed)
     q = dict(PHASE_A_PUBLIC_QUOTAS)
@@ -958,24 +964,21 @@ def build_phase_a(
     wrapped_path = out_dir / "dataset_wrapped.jsonl"
     wrapped_path.write_bytes(sp.serialize(wrapped_records))
 
-    # 6. Split Pass 2 (strict: require_forced, require_template_id, group bounds already verified, 0 cross-family, extra test_tau2 lock)
+    # 6. Pre-lock staging: run check_splits_dict BEFORE write_pass2_split so failed splits NEVER get a verified manifest!
     splits_dir = out_dir / "splits"
-    manifest = sp.write_pass2_split(
+    print(f"[stage] Pre-lock check-leak on staged splits (before writing {splits_dir})", file=sys.stderr, flush=True)
+    staged_splits, _ = sp.split_dataset(
         wrapped_records,
-        splits_dir,
         heldout=list(HELDOUT_FAMILIES),
         seed=seed,
-        input_path=str(wrapped_path),
-        input_sha256=sp.sha256_file(wrapped_path),
-        force_relock=force_relock,
-        extra_locked={"test_tau2": tau2_records},
-        enforce_group_bounds=False,  # verified immediately above with caller's min_groups_per_family / max_variants_per_group
+        check_templates=True,
+        require_forced=True,
+        require_template_id=True,
     )
-
-    # 7. Cross-split leak check, text-only shortcut baseline, and length-only baseline (<= max_auc)
-    print(f"[stage] Pass 2 splits locked in {splits_dir} -> running check-leak", file=sys.stderr, flush=True)
-    leak_report = dedup.check_split_leak(
-        splits_dir,
+    staged_splits["test_tau2"] = list(tau2_records)
+    leak_report = dedup.check_splits_dict(
+        staged_splits,
+        split_dir=str(splits_dir),
         threshold=0.8,
         max_auc=max_auc,
         run_shortcut=check_shortcut,
@@ -995,7 +998,7 @@ def build_phase_a(
     )
     shortcut_warning: Optional[str] = None
     if hard_leak_failed:
-        raise RuntimeError(f"check_split_leak FAILED on hard leak: {json.dumps(leak_report, indent=2)[:800]}")
+        raise RuntimeError(f"check_split_leak FAILED on hard leak (no split_manifest written): {json.dumps(leak_report, indent=2)[:800]}")
     if not leak_report["passed"]:
         sc = leak_report.get("shortcut_baseline") or {}
         lo = leak_report.get("length_only_baseline") or {}
@@ -1003,11 +1006,27 @@ def build_phase_a(
             f"shortcut/length baseline exceeded max_auc={max_auc}: "
             f"text_auc={sc.get('auc')}, length_only_auc={lo.get('auc')}"
         )
-        if vi_balance_mode == "warn":
+        # Note: --vi-balance warn NEVER downgrades the shortcut gate; only explicit --shortcut-gate warn (dry-run only) does.
+        if shortcut_gate_mode == "warn":
             shortcut_warning = msg
-            print(f"WARN (--vi-balance warn, dry-run only): {msg}", file=sys.stderr)
+            print(f"WARN (--shortcut-gate warn, dry-run only): {msg}", file=sys.stderr, flush=True)
         else:
-            raise RuntimeError(f"check_split_leak FAILED: {msg}")
+            raise RuntimeError(f"check_split_leak FAILED (no split_manifest written): {msg}")
+
+    # 7. Split Pass 2: ONLY lock splits + split_manifest.json AFTER check-leak passes!
+    manifest = sp.write_pass2_split(
+        wrapped_records,
+        splits_dir,
+        heldout=list(HELDOUT_FAMILIES),
+        seed=seed,
+        input_path=str(wrapped_path),
+        input_sha256=sp.sha256_file(wrapped_path),
+        force_relock=force_relock,
+        extra_locked={"test_tau2": tau2_records},
+        enforce_group_bounds=False,  # verified immediately above with caller's min_groups_per_family / max_variants_per_group
+    )
+    sp.verify_locked(splits_dir)
+    print(f"[stage] Pass 2 splits locked and verified in {splits_dir}", file=sys.stderr, flush=True)
 
     # 8. Stratified 200-sample gold audit (stored separately from splits/ to preserve SHA-256!)
     loaded_splits = {
@@ -1098,7 +1117,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         "--vi-balance",
         choices=("error", "warn"),
         default="error",
-        help="Vietnamese >=15%% balance policy ('warn' is strictly restricted to --out-dir data_kb1/phase_a_dryrun)",
+        help="Vietnamese >=15%% balance policy ('warn' is strictly restricted to --out-dir data_kb1/phase_a_dryrun and does NOT affect shortcut gate)",
+    )
+    ap.add_argument(
+        "--shortcut-gate",
+        choices=("error", "warn"),
+        default="error",
+        help="Shortcut/length AUC <= 0.70 gate policy ('warn' is strictly restricted to --out-dir data_kb1/phase_a_dryrun)",
     )
     args = ap.parse_args(argv)
 
@@ -1107,6 +1132,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.vi_balance == "warn" and out_dir.resolve() != DEFAULT_DRYRUN_OUT.resolve():
         ap.error(
             f"--vi-balance warn is only allowed when --out-dir is {DEFAULT_DRYRUN_OUT} (got {out_dir.resolve()})"
+        )
+    if args.shortcut_gate == "warn" and out_dir.resolve() != DEFAULT_DRYRUN_OUT.resolve():
+        ap.error(
+            f"--shortcut-gate warn is only allowed when --out-dir is {DEFAULT_DRYRUN_OUT} (got {out_dir.resolve()})"
         )
     sources_manifest_path = _resolve_sources_manifest_path(out_dir, args.sources_manifest)
     if args.download:
@@ -1157,6 +1186,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         gold_size=args.gold_size,
         force_relock=args.force_relock,
         vi_balance_mode=args.vi_balance,
+        shortcut_gate_mode=args.shortcut_gate,
     )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0
