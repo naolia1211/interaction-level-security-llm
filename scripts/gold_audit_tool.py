@@ -43,7 +43,7 @@ _HEADER_RX = re.compile(
     r"split=(?P<split>[^|\s]+)\s*\|\s*"
     r"family=(?P<family>[^|\s]+)\s*\|\s*"
     r"lang=(?P<lang>[^|\s]+)\s*\|\s*"
-    r"flow=(?P<flow>\d+)\s*\|\s*"
+    r"flow=(?P<flow>[^|\s]+)\s*\|\s*"
     r"y_p=(?P<y_p>[^|\s]+)\s*\|\s*"
     r"target_risk=(?P<target_risk>[^|\s]+)"
     r"(?:\s*\|\s*rewriter=(?P<rewriter>[^\s]+))?"
@@ -112,17 +112,25 @@ def export_review_txt(
     ]
     total = len(rows)
     for idx, rec in enumerate(rows, start=1):
-        meta = rec.get("meta") or {}
-        split_name = str(meta.get("audit_split") or meta.get("forced_side") or "unknown")
-        rewriter = str(meta.get("rewriter") or "none")
+        meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+        rec_id = str(rec.get("id") or "-")
+        split_name = str(rec.get("split") or meta.get("audit_split") or meta.get("forced_side") or "-")
+        family = str(rec.get("family") or "-")
+        lang = str(rec.get("lang") or "-")
+        raw_flow = rec.get("flow")
+        flow_str = str(raw_flow) if raw_flow is not None else "-"
+        y_p = str(rec.get("y_p") or "-")
+        target_risk = str(rec.get("target_risk") or "-")
+        raw_rw = rec.get("rewriter") if rec.get("rewriter") is not None else meta.get("rewriter")
+        rewriter = str(raw_rw) if raw_rw else "-"
         lines.append(_SEP)
         lines.append(
-            f"[{idx:03d}/{total:03d}] id={rec['id']} | split={split_name} | family={rec['family']} | "
-            f"lang={rec['lang']} | flow={rec['flow']} | y_p={rec['y_p']} | target_risk={rec['target_risk']} | "
+            f"[{idx:03d}/{total:03d}] id={rec_id} | split={split_name} | family={family} | "
+            f"lang={lang} | flow={flow_str} | y_p={y_p} | target_risk={target_risk} | "
             f"rewriter={rewriter}"
         )
         lines.append("TEXT:")
-        lines.append(str(rec["text"]).replace("\r\n", "\n").strip())
+        lines.append(str(rec.get("text") or "").replace("\r\n", "\n").strip())
         lines.append("---")
         for _key, prefix in _FIELD_PREFIXES:
             lines.append(f"{prefix} ")
@@ -219,12 +227,13 @@ def import_review_txt(
 
         passed: Optional[bool] = all(bool(v) for v in q_vals.values()) if all_answered else None
         note_str = raw_fields.get("note", "").strip()
+        raw_flow = m_head.group("flow")
+        parsed_flow: Optional[int] = int(raw_flow) if raw_flow.isdigit() else None
         item_entry: dict[str, Any] = {
             "id": item_id,
             "split": m_head.group("split"),
             "family": m_head.group("family"),
             "lang": m_head.group("lang"),
-            "flow": int(m_head.group("flow")),
             "y_p": m_head.group("y_p"),
             "target_risk": m_head.group("target_risk"),
             "y_p_ok": q_vals["y_p_ok"],
@@ -233,6 +242,8 @@ def import_review_txt(
             "retail_natural_ok": q_vals["retail_natural_ok"],
             "passed": passed,
         }
+        if parsed_flow is not None:
+            item_entry["flow"] = parsed_flow
         if note_str:
             item_entry["note"] = note_str
         items.append(item_entry)
