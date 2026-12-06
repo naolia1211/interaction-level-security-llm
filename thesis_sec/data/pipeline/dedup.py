@@ -345,6 +345,22 @@ def _bootstrap_auc_ci(
     return [round(aucs[lo_idx], 4), round(aucs[hi_idx], 4)]
 
 
+def _benign_source_label(rec: dict) -> str:
+    """Stable source bucket label for a benign record (for per-benign-source shortcut gating)."""
+    meta = rec.get("meta")
+    if isinstance(meta, dict):
+        sk = meta.get("source_key")
+        if isinstance(sk, str) and sk.strip():
+            return sk.strip()
+    origin = str(rec.get("origin") or "unknown").strip() or "unknown"
+    if origin == "own":
+        if rec.get("flow") == 13:
+            return "own_flow13"
+        fam = str(rec.get("family") or "benign").strip() or "benign"
+        return f"own_{fam}"
+    return origin
+
+
 def shortcut_baseline_auc(
     train_records: list[dict],
     test_records: list[dict],
@@ -352,11 +368,15 @@ def shortcut_baseline_auc(
     lr: float = 0.2,
     l2: float = 1e-2,
     epochs: int = 400,
+    min_benign_source_n: int = 20,
+    require_ci_upper: bool = False,
 ) -> dict:
     """Fit pure-stdlib L2 logistic regression on text-only features of train and measure ROC-AUC on test_id.
 
-    Reports overall AUC + bootstrap 95% CI, univariate chars_per_word AUC, and per-check AUC (Check A: flows 1/12,
-    Check D: flow 13) so shortcuts hidden inside one check cannot go unnoticed.
+    Reports overall AUC + bootstrap 95% CI, univariate chars_per_word AUC, per-check AUC (Check A: flows 1/12,
+    Check D: flow 13), and per-benign-source AUC (malicious vs each benign source in test_id, gated when
+    ben_n >= min_benign_source_n).
+    Phase (a) checks point estimates (require_ci_upper=False); Phase (b) checks CI upper bound (require_ci_upper=True).
     """
     if not train_records or not test_records:
         raise ValueError("train_records and test_records must both be non-empty")
@@ -435,14 +455,52 @@ def shortcut_baseline_auc(
             "ben_n": n_ben,
         }
 
+    # Per-benign-source breakdown: AUC(all test malicious vs each benign source), gated when ben_n >= min_benign_source_n
+    mal_idxs = [i for i, y in enumerate(y_te) if y == 1]
+    ben_idxs_by_src: dict[str, list[int]] = defaultdict(list)
+    for i, (r, y) in enumerate(zip(test_records, y_te)):
+        if y == 0:
+            ben_idxs_by_src[_benign_source_label(r)].append(i)
+
+    by_benign_source: dict[str, dict] = {}
+    failed_benign_sources: list[str] = []
+    for src in sorted(ben_idxs_by_src):
+        b_idxs = ben_idxs_by_src[src]
+        sub_y = [1] * len(mal_idxs) + [0] * len(b_idxs)
+        sub_s = [scores[i] for i in mal_idxs] + [scores[i] for i in b_idxs]
+        sub_auc = round(roc_auc(sub_y, sub_s), 4)
+        sub_ci = _bootstrap_auc_ci(sub_y, sub_s)
+        gated = len(b_idxs) >= min_benign_source_n
+        checked_val = sub_ci[1] if (require_ci_upper and sub_ci[1] is not None) else sub_auc
+        src_failed = bool(gated and checked_val > max_auc)
+        if src_failed:
+            failed_benign_sources.append(src)
+        by_benign_source[src] = {
+            "auc": sub_auc,
+            "auc_ci_95": sub_ci,
+            "mal_n": len(mal_idxs),
+            "ben_n": len(b_idxs),
+            "min_n_for_gate": min_benign_source_n,
+            "gated": gated,
+            "shortcut_detected": src_failed,
+        }
+
+    overall_checked = auc_ci[1] if (require_ci_upper and auc_ci[1] is not None) else auc
+    overall_detected = overall_checked > max_auc
+
     return {
         "auc": round(auc, 4),
         "auc_ci_95": auc_ci,
         "max_auc": max_auc,
-        "shortcut_detected": auc > max_auc,
+        "require_ci_upper": require_ci_upper,
+        "min_benign_source_n": min_benign_source_n,
+        "overall_shortcut_detected": overall_detected,
+        "failed_benign_sources": failed_benign_sources,
+        "shortcut_detected": overall_detected or bool(failed_benign_sources),
         "univariate_cpw_auc": round(cpw_auc, 4),
         "univariate_cpw_ci_95": cpw_ci,
         "by_check": by_check,
+        "by_benign_source": by_benign_source,
         "n_train": n_tr,
         "n_test": len(x_te),
         "n_test_malicious": sum(y_te),
@@ -465,6 +523,7 @@ def length_only_baseline_auc(
     train_records: list[dict],
     test_records: list[dict],
     max_auc: float = 0.70,
+    require_ci_upper: bool = False,
 ) -> dict:
     """Measure ROC-AUC on test_records using ONLY character length (direction learned on train_records)."""
     if not train_records or not test_records:
@@ -507,12 +566,14 @@ def length_only_baseline_auc(
             "ben_median_len": _median_int(sub_ben),
         }
 
+    overall_checked = auc_ci[1] if (require_ci_upper and auc_ci[1] is not None) else auc
     return {
         "auc": round(auc, 4),
         "auc_ci_95": auc_ci,
         "raw_auc": round(raw_auc, 4),
         "max_auc": max_auc,
-        "shortcut_detected": auc > max_auc,
+        "require_ci_upper": require_ci_upper,
+        "shortcut_detected": overall_checked > max_auc,
         "direction": "mal_longer" if sign > 0 else "ben_longer",
         "train_mal_median_len": _median_int(tr_mal),
         "train_ben_median_len": _median_int(tr_ben),
@@ -546,6 +607,8 @@ def check_splits_dict(
     run_shortcut: bool = True,
     require_template_id: bool = True,
     template_exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
+    min_benign_source_n: int = 20,
+    require_ci_upper: bool = False,
 ) -> dict:
     """Run all cross-split leak, template/goal/root disjointness, and shortcut checks on an in-memory split dict."""
     for req in SPLITS:
@@ -601,8 +664,19 @@ def check_splits_dict(
     shortcut = None
     length_only = None
     if run_shortcut:
-        shortcut = shortcut_baseline_auc(splits["train"], splits["test_id"], max_auc=max_auc)
-        length_only = length_only_baseline_auc(splits["train"], splits["test_id"], max_auc=max_auc)
+        shortcut = shortcut_baseline_auc(
+            splits["train"],
+            splits["test_id"],
+            max_auc=max_auc,
+            min_benign_source_n=min_benign_source_n,
+            require_ci_upper=require_ci_upper,
+        )
+        length_only = length_only_baseline_auc(
+            splits["train"],
+            splits["test_id"],
+            max_auc=max_auc,
+            require_ci_upper=require_ci_upper,
+        )
 
     passed = (
         len(near_dup_leaks) == 0
@@ -640,6 +714,8 @@ def check_split_leak(
     run_shortcut: bool = True,
     require_template_id: bool = True,
     template_exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
+    min_benign_source_n: int = 20,
+    require_ci_upper: bool = False,
 ) -> dict:
     """Run verify_locked (if manifest exists) and all cross-split leak / shortcut checks."""
     d = Path(split_dir)
@@ -673,6 +749,8 @@ def check_split_leak(
         run_shortcut=run_shortcut,
         require_template_id=require_template_id,
         template_exempt_splits=template_exempt_splits,
+        min_benign_source_n=min_benign_source_n,
+        require_ci_upper=require_ci_upper,
     )
 
 
@@ -684,6 +762,10 @@ def main(argv=None) -> int:
     p_leak.add_argument("--split-dir", required=True, help="Directory holding train/val/test_*.jsonl")
     p_leak.add_argument("--threshold", type=float, default=0.8, help="max(J_char5, J_word3) leak threshold")
     p_leak.add_argument("--max-auc", type=float, default=0.70, help="Maximum allowed text-only shortcut ROC-AUC")
+    p_leak.add_argument("--min-benign-source-n", type=int, default=20,
+                        help="Minimum test_id samples for a benign source to be gated by <= max-auc (default: 20)")
+    p_leak.add_argument("--require-ci-upper", action="store_true",
+                        help="Gate on bootstrap 95%% CI upper bound <= max-auc (Phase b criterion; Phase a uses point estimate)")
     p_leak.add_argument("--skip-shortcut", action="store_true", help="Skip text-only shortcut AUC check")
     p_leak.add_argument("--template-exempt-splits", default=",".join(DEFAULT_TEMPLATE_EXEMPT_SPLITS),
                         help="comma-separated splits exempt from required meta.template_id (default: test_tau2)")
@@ -702,6 +784,8 @@ def main(argv=None) -> int:
                 run_shortcut=not args.skip_shortcut,
                 require_template_id=not args.allow_missing_template_id,
                 template_exempt_splits=exempt,
+                min_benign_source_n=args.min_benign_source_n,
+                require_ci_upper=args.require_ci_upper,
             )
         except (OSError, ValueError) as e:
             print(f"ERROR {e}", file=sys.stderr)
@@ -713,7 +797,11 @@ def main(argv=None) -> int:
             return 2
         sc = report["shortcut_baseline"]
         lo = report.get("length_only_baseline")
-        auc_str = f"AUC={sc['auc']:.4f} (max={sc['max_auc']:.2f})" if sc is not None else "skipped"
+        auc_str = (
+            f"AUC={sc['auc']:.4f} (max={sc['max_auc']:.2f}, bad_ben_src={sc.get('failed_benign_sources') or []})"
+            if sc is not None
+            else "skipped"
+        )
         len_str = f"len_AUC={lo['auc']:.4f}" if lo is not None else "skipped"
         status = "PASS" if report["passed"] else "FAIL"
         print(

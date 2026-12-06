@@ -1341,9 +1341,12 @@ def build_phase_a(
     if not leak_report["passed"]:
         sc = leak_report.get("shortcut_baseline") or {}
         lo = leak_report.get("length_only_baseline") or {}
+        bad_srcs = sc.get("failed_benign_sources") or []
         msg = (
             f"shortcut/length baseline exceeded max_auc={max_auc}: "
-            f"text_auc={sc.get('auc')}, length_only_auc={lo.get('auc')}"
+            f"text_auc={sc.get('auc')} (ci={sc.get('auc_ci_95')}), "
+            f"length_only_auc={lo.get('auc')} (ci={lo.get('auc_ci_95')}), "
+            f"failed_benign_sources={bad_srcs}"
         )
         # Note: --vi-balance warn NEVER downgrades the shortcut gate; only explicit --shortcut-gate warn (dry-run only) does.
         if shortcut_gate_mode == "warn":
@@ -1406,7 +1409,10 @@ def build_phase_a(
         "shortcut_auc_ci_95": (leak_report.get("shortcut_baseline") or {}).get("auc_ci_95"),
         "univariate_cpw_auc": (leak_report.get("shortcut_baseline") or {}).get("univariate_cpw_auc"),
         "shortcut_by_check": (leak_report.get("shortcut_baseline") or {}).get("by_check"),
+        "shortcut_by_benign_source": (leak_report.get("shortcut_baseline") or {}).get("by_benign_source"),
+        "shortcut_failed_benign_sources": (leak_report.get("shortcut_baseline") or {}).get("failed_benign_sources"),
         "length_only_auc": (leak_report.get("length_only_baseline") or {}).get("auc"),
+        "length_only_auc_ci_95": (leak_report.get("length_only_baseline") or {}).get("auc_ci_95"),
         "length_only_baseline": leak_report.get("length_only_baseline"),
         "shortcut_warning": shortcut_warning,
         "gold_size": len(review_rows),
