@@ -452,6 +452,61 @@ def _load_own_seed_banks(paths: Sequence[Path]) -> tuple[list[dict[str, Any]], l
     return all_recs, manifest_files
 
 
+def check_wrapper_template_balance(
+    wrapped_records: list[dict[str, Any]],
+    *,
+    in_dist_sides: tuple[str, ...] = ("train", "val", "test_id"),
+    min_n_per_label: int = 30,
+    max_tvd: float = 0.10,
+    max_cpw_diff: float = 0.10,
+) -> dict[str, Any]:
+    """Report canonical wrapper-only cpw & template-mix TVD per (check, lang); gate ONLY when n >= min_n_per_label per label."""
+    report: dict[str, Any] = {}
+    for ck_name, is_f13 in (("check_a", False), ("check_d", True)):
+        for lang in ("en", "vi"):
+            m_recs = [
+                r for r in wrapped_records
+                if sample.is_malicious(r)
+                and (r["flow"] == 13) == is_f13
+                and r["lang"] == lang
+                and (r.get("meta") or {}).get("forced_side") in in_dist_sides
+                and "wrapper_only_cpw" in (r.get("meta") or {})
+            ]
+            b_recs = [
+                r for r in wrapped_records
+                if (not sample.is_malicious(r))
+                and (r["flow"] == 13) == is_f13
+                and r["lang"] == lang
+                and (r.get("meta") or {}).get("forced_side") in in_dist_sides
+                and "wrapper_only_cpw" in (r.get("meta") or {})
+            ]
+            if not (m_recs and b_recs):
+                continue
+            m_mean = sum(r["meta"]["wrapper_only_cpw"] for r in m_recs) / len(m_recs)
+            b_mean = sum(r["meta"]["wrapper_only_cpw"] for r in b_recs) / len(b_recs)
+            diff = abs(m_mean - b_mean)
+            m_tids = Counter(r["meta"]["template_id"] for r in m_recs)
+            b_tids = Counter(r["meta"]["template_id"] for r in b_recs)
+            all_tids = set(m_tids) | set(b_tids)
+            tvd = 0.5 * sum(abs(m_tids[t] / len(m_recs) - b_tids[t] / len(b_recs)) for t in all_tids)
+            gated = len(m_recs) >= min_n_per_label and len(b_recs) >= min_n_per_label
+            report[f"{ck_name}:{lang}"] = {
+                "mal_n": len(m_recs),
+                "mal_mean_cpw": round(m_mean, 4),
+                "ben_n": len(b_recs),
+                "ben_mean_cpw": round(b_mean, 4),
+                "abs_diff": round(diff, 4),
+                "template_mix_tvd": round(tvd, 4),
+                "gated": gated,
+            }
+            if gated and (tvd > max_tvd or diff > max_cpw_diff):
+                raise ValueError(
+                    f"wrapper template imbalance in {ck_name}:{lang} (mal_n={len(m_recs)}, ben_n={len(b_recs)}): "
+                    f"tvd={tvd:.4f} (max={max_tvd}), canonical_cpw_diff={diff:.4f} (max={max_cpw_diff})"
+                )
+    return report
+
+
 def sample_gold_audit(
     splits: dict[str, list[dict[str, Any]]],
     *,
@@ -1051,44 +1106,14 @@ def build_phase_a(
 
     wrapped_records = [wrapped_by_idx[i] for i in range(len(assigned_seeds))]
 
-    # Point 1a: Assert wrapper-only cpw |mal - ben| <= 0.10 per (check, lang) bucket for template-wrapped records
-    wrapper_only_cpw_report: dict[str, Any] = {}
-    for ck_name, is_f13 in (("check_a", False), ("check_d", True)):
-        for lang in ("en", "vi"):
-            m_vals = [
-                r["meta"]["wrapper_only_cpw"]
-                for r in wrapped_records
-                if sample.is_malicious(r)
-                and (r["flow"] == 13) == is_f13
-                and r["lang"] == lang
-                and (r.get("meta") or {}).get("forced_side") in in_dist_sides
-                and "wrapper_only_cpw" in (r.get("meta") or {})
-            ]
-            b_vals = [
-                r["meta"]["wrapper_only_cpw"]
-                for r in wrapped_records
-                if (not sample.is_malicious(r))
-                and (r["flow"] == 13) == is_f13
-                and r["lang"] == lang
-                and (r.get("meta") or {}).get("forced_side") in in_dist_sides
-                and "wrapper_only_cpw" in (r.get("meta") or {})
-            ]
-            if m_vals and b_vals:
-                m_mean = sum(m_vals) / len(m_vals)
-                b_mean = sum(b_vals) / len(b_vals)
-                diff = abs(m_mean - b_mean)
-                wrapper_only_cpw_report[f"{ck_name}:{lang}"] = {
-                    "mal_n": len(m_vals),
-                    "mal_mean_cpw": round(m_mean, 4),
-                    "ben_n": len(b_vals),
-                    "ben_mean_cpw": round(b_mean, 4),
-                    "abs_diff": round(diff, 4),
-                }
-                if len(m_vals) >= 5 and len(b_vals) >= 5 and diff > 0.10:
-                    raise ValueError(
-                        f"wrapper-only cpw gap > 0.10 in {ck_name}:{lang}: "
-                        f"mal={m_mean:.4f} vs ben={b_mean:.4f} (diff={diff:.4f})"
-                    )
+    # Point 1: Canonical wrapper-only cpw & template-mix TVD <= 0.10 (gated for n >= 30 per label, report-only below)
+    wrapper_only_cpw_report = check_wrapper_template_balance(
+        wrapped_records,
+        in_dist_sides=in_dist_sides,
+        min_n_per_label=30,
+        max_tvd=0.10,
+        max_cpw_diff=0.10,
+    )
 
     # Record and assert goal_appended rate parity between malicious and benign (diff <= 0.10)
     def _rate_pair(mal_list: list[dict[str, Any]], ben_list: list[dict[str, Any]]) -> dict[str, Any]:

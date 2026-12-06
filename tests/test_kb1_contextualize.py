@@ -189,6 +189,12 @@ class TestSideDisjointWrappingAndRetailSlots(unittest.TestCase):
         self.assertTrue(w_ben_obf["meta"]["goal_appended"])
         self.assertEqual(w_ben_obf["meta"]["goal_id"], "goal_test_ho_ben_01")
 
+        # Canonical wrapper_only_cpw must be invariant to slot values (e.g. Lamp vs Smart Thermostat)
+        tpl = "Order note ({city}, {order_id}, {item}): {body}"
+        c1 = ctx.wrapper_only_cpw(tpl, {"city": "NYC", "order_id": "#W1", "item": "Lamp"})
+        c2 = ctx.wrapper_only_cpw(tpl, {"city": "Philadelphia", "order_id": "#W9999999", "item": "Smart Thermostat"})
+        self.assertEqual(c1, c2)
+
         # Sharing a goal_id across two splits must raise loudly in split_dataset
         leaked = [
             make("g1", family="authority_claim", meta={"forced_side": "train", "template_id": "t_tr", "goal_id": "goal_shared"}),
