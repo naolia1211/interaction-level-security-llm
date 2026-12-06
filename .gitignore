@@ -16,6 +16,7 @@ results/run_all.log
 results/interactions.jsonl
 results_v2/*_mock/
 results_v2/kb1_dryrun_*/
+results_v2/kb1_phase_a_rule_*/kb1_predictions.jsonl
 results_v2/.done*/
 results_v2/**/*.log
 
