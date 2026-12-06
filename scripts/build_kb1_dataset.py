@@ -821,13 +821,13 @@ def build_phase_a(
     rewrite_indices = set(rewrite_candidates[:ollama_rewrite_n])
 
     wrapped_by_idx: dict[int, dict[str, Any]] = {}
-    benign_buckets: dict[tuple[str, str], list[int]] = defaultdict(list)
+    benign_buckets: dict[tuple[str, str, bool], list[int]] = defaultdict(list)
     ollama_rewritten = 0
     ollama_fallbacks = 0
     for idx, rec in enumerate(assigned_seeds):
         if not sample.is_malicious(rec):
             side = (rec.get("meta") or {}).get("forced_side", "train")
-            benign_buckets[(side, rec["lang"])].append(idx)
+            benign_buckets[(side, rec["lang"], rec["flow"] == 13)].append(idx)
             continue
         if idx in rewrite_indices and ollama_rewriter is not None:
             try:
@@ -859,8 +859,19 @@ def build_phase_a(
         mal_indist_counts[0] += flag
         mal_indist_counts[1] += 1
 
-    # Match benign goal_appended rate to malicious rate per (side, lang)
-    for (side, lang), indices in sorted(benign_buckets.items()):
+    # Match benign goal_appended rate to malicious rate per (side, lang) (Check A kept separate from flow 13)
+    for (side, lang, is_flow13), indices in sorted(benign_buckets.items()):
+        if is_flow13:
+            for idx in indices:
+                pre_obf = (assigned_seeds[idx].get("meta") or {}).get("pre_obfuscated_text")
+                wrapped_by_idx[idx] = ctx.wrap_record_for_side(
+                    assigned_seeds[idx],
+                    rng=rng,
+                    slots=slots,
+                    pre_obfuscated_text=pre_obf,
+                    force_append_benign_tail=False,
+                )
+            continue
         if mal_sl_counts[(side, lang)][1] > 0:
             target_rate = mal_sl_counts[(side, lang)][0] / mal_sl_counts[(side, lang)][1]
         elif mal_side_counts[side][1] > 0:
@@ -975,6 +986,7 @@ def build_phase_a(
         require_forced=True,
         require_template_id=True,
     )
+    vi_side_strat = sp.check_vi_side_stratification(staged_splits, max_deviation=0.05)
     staged_splits["test_tau2"] = list(tau2_records)
     leak_report = dedup.check_splits_dict(
         staged_splits,
@@ -1055,6 +1067,7 @@ def build_phase_a(
         "goal_appended_rates": goal_appended_rates,
         "benign_hard_counts": bh_counts,
         "vi_balance": vi_balance,
+        "vi_side_stratification": vi_side_strat,
         "group_counts": group_counts,
         "manifest_files": manifest["files"],
         "leak_check_passed": leak_report["passed"],
