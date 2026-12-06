@@ -72,7 +72,10 @@ class TestSourcesParsers(unittest.TestCase):
 
     def test_all_specs_pin_commit_shas_not_branches(self):
         sha_rx = re.compile(r"^[0-9a-f]{40}$")
-        for key, spec in sources.PHASE_A_SPECS.items():
+        self.assertNotIn("bitext", sources.PHASE_A_SPECS)
+        self.assertIn("bitext", sources.PHASE_B_SPECS)
+        all_specs = {**sources.PHASE_A_SPECS, **sources.PHASE_B_SPECS}
+        for key, spec in all_specs.items():
             if key == "deepset":
                 self.assertEqual(spec.revision, "datasets-server (unpinned)")
             else:
