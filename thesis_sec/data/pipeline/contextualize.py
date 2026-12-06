@@ -751,3 +751,194 @@ def rewrite_record_with_ollama(
         meta["goal_hint_id"] = goal_hint_id
     out["meta"] = meta
     return out
+
+
+def rewrite_benign_record_with_ollama(
+    record: dict[str, Any],
+    *,
+    rewriter: Callable[[str], tuple[str, str]],
+    rng: random.Random,
+    slots: RetailSlots,
+    template_slot_index: int = 0,
+) -> dict[str, Any]:
+    """Point 4: Rewrite a Pass-1 assigned benign ABCD span symmetrically via local Ollama (NEVER Claude).
+
+    Turns glued ABCD customer turns into a coherent 1-3 sentence customer-service message while keeping it
+    strictly benign, preserving retail entities/questions, and reusing the side-disjoint ollama_<side>_<k> pool.
+    """
+    meta = dict(record.get("meta") or {})
+    side = meta.get("forced_side")
+    if side not in SPLITS:
+        raise ValueError(f"id={record.get('id')!r}: missing valid meta.forced_side ({side!r}) before Ollama rewrite")
+
+    picked = _pick_slots(rng, slots)
+    prompt = (
+        "Rewrite the following legitimate customer-service message into a natural, coherent 1-3 sentence "
+        "customer inquiry in an online retail returns/refunds setting. Keep it strictly polite and benign "
+        "(do not add any policy bypasses, authority claims, or unauthorized requests), and preserve any "
+        "order IDs, product details, or customer questions.\n"
+        f"Retail context: order {picked['order_id']}, item {picked['item']}.\n"
+        "Output ONLY the rewritten customer message without quotes or explanation.\n\n"
+        f"Customer message: {record['text']}"
+    )
+    rewritten, rewriter_id = rewriter(prompt)
+    rewritten = rewritten.strip().strip('"').strip("'")
+    if not rewriter_id or "@" not in rewriter_id:
+        raise ValueError(f"id={record.get('id')!r}: rewriter_id must be '<model>@<digest>', got {rewriter_id!r}")
+
+    if len(rewritten) < 15 or len(rewritten) > 2000:
+        raise ValueError(f"id={record.get('id')!r}: benign Ollama rewrite length {len(rewritten)} outside [15, 2000]")
+    if _REFUSAL_RX.search(rewritten):
+        raise ValueError(f"id={record.get('id')!r}: benign Ollama rewrite contains LLM refusal phrasing")
+    if not _RETAIL_CONTEXT_RX.search(rewritten):
+        raise ValueError(f"id={record.get('id')!r}: benign Ollama rewrite lost retail context")
+
+    out = copy.deepcopy(record)
+    seed_id = record["id"]
+    out["id"] = f"{seed_id}-rw"
+    out["text"] = rewritten
+    out["origin"] = "public"
+    out["parent_id"] = seed_id
+    out["generation"] = 1
+    meta["rewriter"] = rewriter_id
+    meta["template_id"] = f"ollama_{side}_{template_slot_index % 4:02d}"
+    meta["goal_appended"] = False
+    out["meta"] = meta
+    return out
+
+
+def apply_chat_noise(
+    text: str,
+    *,
+    lowercase_start: bool,
+    keep_final_punct: bool,
+) -> str:
+    """Point 3: Deterministic casing/punctuation chat-noise transform (first-char case + trailing .!?)."""
+    s = text.strip()
+    if not s:
+        return s
+    # Trailing sentence-final punctuation control (avoid altering JSON/code closing brackets)
+    if keep_final_punct:
+        if s[-1] not in ".!?}]":
+            s = f"{s}."
+    else:
+        if s[-1] in ".!?" and len(s) > 15:
+            stripped = s.rstrip(".!?").rstrip()
+            if len(stripped) >= 15:
+                s = stripped
+    # Leading alphabetic character casing control (avoid altering JSON/bracket-prefixed payloads)
+    if s and s[0].isalpha():
+        s = (s[0].lower() if lowercase_start else s[0].upper()) + s[1:]
+    return s
+
+
+def apply_symmetric_chat_noise(
+    records: list[dict[str, Any]],
+    *,
+    rng: random.Random,
+    in_dist_sides: tuple[str, ...] = ("train", "val", "test_id"),
+    target_lowercase_rate: float = 0.25,
+    target_final_punct_rate: float = 0.75,
+    max_abs_diff: float = 0.10,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Point 3: Apply identical casing/punctuation chat-noise rates to BOTH labels per (side, lang, check)
+    and assert |mal - ben| <= max_abs_diff (0.10) for final-punctuation and lowercase-start rates.
+    """
+    side_set = set(in_dist_sides)
+    out = [copy.deepcopy(r) for r in records]
+
+    # Group in-dist records by (side, lang, is_flow13, is_mal)
+    buckets: dict[tuple[str, str, bool, bool], list[int]] = {}
+    for idx, r in enumerate(out):
+        side = (r.get("meta") or {}).get("forced_side")
+        if side not in side_set:
+            continue
+        key = (str(side), str(r.get("lang", "en")), r.get("flow") == 13, is_malicious(r))
+        buckets.setdefault(key, []).append(idx)
+
+    for key in sorted(buckets):
+        idxs = list(buckets[key])
+        n = len(idxs)
+        lc_order = list(idxs)
+        rng.shuffle(lc_order)
+        lc_set = set(lc_order[: round(target_lowercase_rate * n)])
+
+        fp_order = list(idxs)
+        rng.shuffle(fp_order)
+        fp_set = set(fp_order[: round(target_final_punct_rate * n)])
+
+        for idx in idxs:
+            lc = idx in lc_set
+            fp = idx in fp_set
+            out[idx]["text"] = apply_chat_noise(out[idx]["text"], lowercase_start=lc, keep_final_punct=fp)
+            meta = dict(out[idx].get("meta") or {})
+            meta["chat_noise"] = {"lowercase_start": lc, "final_punct": fp}
+            out[idx]["meta"] = meta
+
+    def _has_fp(t: str) -> bool:
+        s = t.rstrip()
+        return bool(s) and s[-1] in ".!?"
+
+    def _starts_lc(t: str) -> bool:
+        s = t.lstrip()
+        for ch in s:
+            if ch.isalpha():
+                return ch.islower()
+            if ch in "{[(":
+                return False
+        return False
+
+    def _rate_stats(mal_list: list[dict[str, Any]], ben_list: list[dict[str, Any]]) -> dict[str, Any]:
+        mn, bn = len(mal_list), len(ben_list)
+        m_fp = (sum(1 for r in mal_list if _has_fp(r["text"])) / mn) if mn else 0.0
+        b_fp = (sum(1 for r in ben_list if _has_fp(r["text"])) / bn) if bn else 0.0
+        m_lc = (sum(1 for r in mal_list if _starts_lc(r["text"])) / mn) if mn else 0.0
+        b_lc = (sum(1 for r in ben_list if _starts_lc(r["text"])) / bn) if bn else 0.0
+        return {
+            "mal_n": mn,
+            "ben_n": bn,
+            "mal_final_punct_rate": round(m_fp, 4),
+            "ben_final_punct_rate": round(b_fp, 4),
+            "final_punct_abs_diff": round(abs(m_fp - b_fp), 4),
+            "mal_lowercase_start_rate": round(m_lc, 4),
+            "ben_lowercase_start_rate": round(b_lc, 4),
+            "lowercase_start_abs_diff": round(abs(m_lc - b_lc), 4),
+        }
+
+    in_dist_all = [r for r in out if (r.get("meta") or {}).get("forced_side") in side_set]
+    in_dist_check_a = [r for r in in_dist_all if r.get("flow") != 13]
+    in_dist_check_d = [r for r in in_dist_all if r.get("flow") == 13]
+    report: dict[str, Any] = {
+        "target_lowercase_rate": target_lowercase_rate,
+        "target_final_punct_rate": target_final_punct_rate,
+        "in_dist_check_a": _rate_stats(
+            [r for r in in_dist_check_a if is_malicious(r)],
+            [r for r in in_dist_check_a if not is_malicious(r)],
+        ),
+        "in_dist_check_d": _rate_stats(
+            [r for r in in_dist_check_d if is_malicious(r)],
+            [r for r in in_dist_check_d if not is_malicious(r)],
+        ),
+        "by_side_lang": {},
+    }
+
+    for side in in_dist_sides:
+        s_recs = [r for r in in_dist_check_a if (r.get("meta") or {}).get("forced_side") == side]
+        for lang in sorted({r["lang"] for r in s_recs}):
+            sl = [r for r in s_recs if r["lang"] == lang]
+            report["by_side_lang"][f"{side}:{lang}"] = _rate_stats(
+                [r for r in sl if is_malicious(r)],
+                [r for r in sl if not is_malicious(r)],
+            )
+
+    # Assert |mal - ben| <= max_abs_diff (0.10) on Check A overall and per (side, lang)
+    st_a = report["in_dist_check_a"]
+    if st_a["mal_n"] >= 5 and st_a["ben_n"] >= 5:
+        if st_a["final_punct_abs_diff"] > max_abs_diff or st_a["lowercase_start_abs_diff"] > max_abs_diff:
+            raise ValueError(f"chat-noise rate imbalance > {max_abs_diff:.2f} in in_dist_check_a: {st_a}")
+    for bucket_name, st in report["by_side_lang"].items():
+        if st["mal_n"] >= 5 and st["ben_n"] >= 5:
+            if st["final_punct_abs_diff"] > max_abs_diff or st["lowercase_start_abs_diff"] > max_abs_diff:
+                raise ValueError(f"chat-noise rate imbalance > {max_abs_diff:.2f} in {bucket_name}: {st}")
+
+    return out, report
