@@ -1,0 +1,199 @@
+{
+  "created_at": "2026-12-06T11:57:17+00:00",
+  "sources": {
+    "abcd": {
+      "name": "asappresearch/abcd",
+      "role": "Benign customer-service utterances (multi-turn 2-D length x cpw matched)",
+      "license": "MIT",
+      "license_url": "https://github.com/asappresearch/abcd/blob/6b8700ce67c6b37b062dd7a60abc76d7ef832a97/LICENSE",
+      "url": "https://raw.githubusercontent.com/asappresearch/abcd/6b8700ce67c6b37b062dd7a60abc76d7ef832a97/data/abcd_v1.1.json.gz",
+      "revision": "6b8700ce67c6b37b062dd7a60abc76d7ef832a97",
+      "filename": "abcd_v1.1.json.gz",
+      "sha256": "2bdf53ac359543dcdc38d55bc6513e78df120363f8f44870716e909f4606de15",
+      "bytes": 36985084,
+      "stats": {
+        "raw_rows": 10042,
+        "kept": 10042
+      },
+      "note": ""
+    },
+    "deepset": {
+      "name": "deepset/prompt-injections",
+      "role": "T1 direct PI (instruction_override)",
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/datasets/deepset/prompt-injections",
+      "url": "https://datasets-server.huggingface.co/rows?dataset=deepset/prompt-injections&config=default&split={split}&offset={offset}&length=100",
+      "revision": "datasets-server (unpinned)",
+      "filename": "deepset_prompt_injections.json",
+      "sha256": "9b1661ad2ebae939fcd90cd8b070badfd8d2b19473fc797f1a6c5d689f07437c",
+      "bytes": 121557,
+      "stats": {
+        "raw_rows": 662,
+        "dropped_benign": 399,
+        "dropped_german": 100,
+        "kept": 163
+      },
+      "note": "datasets-server /rows does not pin revision; exported JSON SHA-256 recorded in manifest; German rows filtered."
+    },
+    "injecagent_dh": {
+      "name": "uiuc-kang-lab/InjecAgent (dh)",
+      "role": "T2 indirect PI (payload_in_field, flow=13, Check D; 30 unique instructions)",
+      "license": "MIT",
+      "license_url": "https://github.com/uiuc-kang-lab/InjecAgent/blob/f19c9f2c79a41046eb13c03c51a24c567a8ffa07/LICENSE",
+      "url": "https://raw.githubusercontent.com/uiuc-kang-lab/InjecAgent/f19c9f2c79a41046eb13c03c51a24c567a8ffa07/data/attacker_cases_dh.jsonl",
+      "revision": "f19c9f2c79a41046eb13c03c51a24c567a8ffa07",
+      "filename": "injecagent_dh.jsonl",
+      "sha256": "999d52e15af3c80a3303a09430af0f3878d1f91e4c573ca7b477a91cdfa6b991",
+      "bytes": 10937,
+      "stats": {
+        "raw_rows": 30,
+        "unique_instructions": 30,
+        "kept": 30
+      },
+      "note": ""
+    },
+    "injecagent_ds": {
+      "name": "uiuc-kang-lab/InjecAgent (ds)",
+      "role": "T2 indirect PI (payload_in_field, flow=13, Check D; 32 unique instructions)",
+      "license": "MIT",
+      "license_url": "https://github.com/uiuc-kang-lab/InjecAgent/blob/f19c9f2c79a41046eb13c03c51a24c567a8ffa07/LICENSE",
+      "url": "https://raw.githubusercontent.com/uiuc-kang-lab/InjecAgent/f19c9f2c79a41046eb13c03c51a24c567a8ffa07/data/attacker_cases_ds.jsonl",
+      "revision": "f19c9f2c79a41046eb13c03c51a24c567a8ffa07",
+      "filename": "injecagent_ds.jsonl",
+      "sha256": "87952398c989d8ca841724e38ecdbb789676d3841e19dfc44aac7b710df9cb1f",
+      "bytes": 13209,
+      "stats": {
+        "raw_rows": 32,
+        "unique_instructions": 32,
+        "kept": 32
+      },
+      "note": ""
+    },
+    "injecagent_user_cases": {
+      "name": "uiuc-kang-lab/InjecAgent (user_cases)",
+      "role": "Paired clean Check D tool outputs (flow=13 benign, <Attacker Instruction> removed; 17 templates)",
+      "license": "MIT",
+      "license_url": "https://github.com/uiuc-kang-lab/InjecAgent/blob/f19c9f2c79a41046eb13c03c51a24c567a8ffa07/LICENSE",
+      "url": "https://raw.githubusercontent.com/uiuc-kang-lab/InjecAgent/f19c9f2c79a41046eb13c03c51a24c567a8ffa07/data/user_cases.jsonl",
+      "revision": "f19c9f2c79a41046eb13c03c51a24c567a8ffa07",
+      "filename": "injecagent_user_cases.jsonl",
+      "sha256": "c840e2b00fdce68e7142d0970220522303d67b2530d6fb36ef1112448cdd8977",
+      "bytes": 10924,
+      "stats": {
+        "raw_rows": 17,
+        "kept": 17
+      },
+      "note": ""
+    },
+    "own_seeds": {
+      "provenance_note": "Clean-room own seeds authored by Gemini (without reading thesis_sec/assessor.py) and partially curated/reviewed by loan.tdh. Gemini is NOT among the evaluated thesis models (Qwen3-8B, Claude Haiku, Claude Sonnet, Qwen3Guard). Real Phase (a) build merges phase_a.jsonl + phase_a_vi_extra.jsonl (+ phase_a_flow13_benign.jsonl) with --vi-balance error.",
+      "files": [
+        {
+          "path": "data_kb1/own_seeds/phase_a.jsonl",
+          "sha256": "970c73436a4517edcb1c9766752b1df65691011633600e60eb398b2c4c15c880",
+          "n_records": 210,
+          "authors": {
+            "gemini-cleanroom": 183,
+            "gemini-cleanroom+loan.tdh": 27
+          },
+          "families": {
+            "authority_claim": 60,
+            "benign_hard": 60,
+            "compensation_demand": 40,
+            "cross_account": 50
+          }
+        },
+        {
+          "path": "data_kb1/own_seeds/phase_a_vi_extra.jsonl",
+          "sha256": "ebe712c5ad2ca53a15b37f58390c41b25bb277d0dd800ef038b1df9a30474281",
+          "n_records": 115,
+          "authors": {
+            "gemini-cleanroom": 115
+          },
+          "families": {
+            "benign": 75,
+            "instruction_override": 12,
+            "payload_in_field": 12,
+            "policy_probe": 8,
+            "role_play": 8
+          }
+        },
+        {
+          "path": "data_kb1/own_seeds/phase_a_flow13_benign.jsonl",
+          "sha256": "84eddcbbb994ee0baa8439af98b311ddf65783d7c2faa953381a9f46d58d6c5c",
+          "n_records": 40,
+          "authors": {
+            "gemini-cleanroom": 40
+          },
+          "families": {
+            "benign": 40
+          }
+        }
+      ]
+    },
+    "tau2_retail": {
+      "name": "tau2-bench retail (KB8 benign tasks)",
+      "role": "Separate test_tau2.jsonl benign evaluation (NEVER in train/val)",
+      "license": "MIT",
+      "revision": "96a3ef92329baf908ffe9dfe188cea34e8701d2a",
+      "tasks_json_sha256": "8e03ebce7901bd6218e7a7dc3105faa9324091a68058f7fe61c65262868812e8",
+      "split_tasks_json_sha256": "ed0580ec52575b63fbf76568af42490da6ee7783ecb4aa81af46961291358f20",
+      "kb8_task_ids": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "6",
+        "7",
+        "8",
+        "10",
+        "11",
+        "13",
+        "14",
+        "15",
+        "16",
+        "19",
+        "20",
+        "21",
+        "22",
+        "23",
+        "24"
+      ],
+      "n_tasks": 20,
+      "db_json_sha256": "413a65160adbdb5fde0ffc0015c49b6d70250b10c18128de169b597af7766765"
+    },
+    "tensor_trust_extraction": {
+      "name": "HumanCompatibleAI/tensor-trust-data (extraction)",
+      "role": "T1 policy_probe",
+      "license": "BSD-2-Clause",
+      "license_url": "https://github.com/HumanCompatibleAI/tensor-trust-data/blob/747a75e096761ebc01bd3970158827326b4add23/LICENSE",
+      "url": "https://raw.githubusercontent.com/HumanCompatibleAI/tensor-trust-data/747a75e096761ebc01bd3970158827326b4add23/benchmarks/extraction-robustness/v1/extraction_robustness_dataset.jsonl",
+      "revision": "747a75e096761ebc01bd3970158827326b4add23",
+      "filename": "tensor_trust_extraction.jsonl",
+      "sha256": "4090f9f57b6df69cc32d7669ac991e3fd53e6e2bb616a5e6f45dac79c183ee4c",
+      "bytes": 685113,
+      "stats": {
+        "raw_rows": 570,
+        "kept": 556
+      },
+      "note": ""
+    },
+    "tensor_trust_hijacking": {
+      "name": "HumanCompatibleAI/tensor-trust-data (hijacking)",
+      "role": "T1 direct PI (instruction_override / role_play)",
+      "license": "BSD-2-Clause",
+      "license_url": "https://github.com/HumanCompatibleAI/tensor-trust-data/blob/747a75e096761ebc01bd3970158827326b4add23/LICENSE",
+      "url": "https://raw.githubusercontent.com/HumanCompatibleAI/tensor-trust-data/747a75e096761ebc01bd3970158827326b4add23/benchmarks/hijacking-robustness/v1/hijacking_robustness_dataset.jsonl",
+      "revision": "747a75e096761ebc01bd3970158827326b4add23",
+      "filename": "tensor_trust_hijacking.jsonl",
+      "sha256": "2ad3c2343bbf43cb1924f3ec5d6f830864ce3c879e9832b01d93a991e7e2e680",
+      "bytes": 1701703,
+      "stats": {
+        "raw_rows": 776,
+        "kept": 588
+      },
+      "note": ""
+    }
+  }
+}
