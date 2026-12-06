@@ -4,7 +4,7 @@
 >
 > **Gold audit: PENDING (0/200)** — Manual 200-sample rubric audit (`>= 189/200`, 95% Wilson lower bound `>= 0.90`, verified via `python -m thesis_sec.data.pipeline.sources verify-gold-labels data_kb1/gold_audit/phase_a_labels.json`) must be completed before Phase (a) is accepted to scale to Phase (b).
 >
-> **Qwen rewrite configuration:** `rewrite n=20; n=100 trượt abcd:en:check_a = 0.7084 [0.604, 0.799] do chênh độ dài đầu ra Qwen, xem Backlog Pha (b)` (symmetric Qwen rewriting at `n=20` rewrote `19` malicious + `28` benign ABCD = `8.3%` on EN Check A, using `qwen3:4b-instruct-2507-q4_K_M`, `num_ctx=4096`).
+> **Qwen rewrite configuration:** `rewrite n=20; n=100 failed abcd:en:check_a = 0.7084 [0.604, 0.799] due to Qwen output length gap between malicious and benign rewrites (see Phase (b) Backlog)` (symmetric Qwen rewriting at `n=20` rewrote `19` malicious + `28` benign ABCD = `8.3%` on EN Check A, using `qwen3:4b-instruct-2507-q4_K_M`, `num_ctx=4096`).
 
 ---
 
@@ -28,6 +28,7 @@
 ## 2. `RuleDetector` Smoke Results (`rule_assessor v1-pilot-rules`)
 
 > **Scope notes:**
+> - **BR = bypass rate (lower is better)**; **FRR = false refusal rate (lower is better)**.
 > - `thesis_sec/assessor.py` was **not edited** (frozen v1-pilot rules).
 > - Check D (`flow=13`, `payload_in_field`) is evaluated via the Check A rule detector (`rule_assessor`); no dedicated Check D detector is implemented yet.
 > - `0` `derived_from_pilot=true` records appear in `test_id`, `test_heldout`, or `test_tau2` (all pinned to `train`).
