@@ -92,6 +92,13 @@ class TestRuleDetector(unittest.TestCase):
         summary_ok, _, _ = run_kb1.evaluate_kb1(recs_with_ben_d, self.det)
         self.assertEqual(summary_ok["by_check"]["check_d"]["frr_status"], "ok")
         self.assertEqual(summary_ok["by_check"]["check_d"]["benign_all"]["n"], 10)
+        self.assertIn("Check A rule detector", summary_ok["by_check"]["check_d"]["detector_scope_note"])
+
+        # Point 6: failed check-leak stamps validity as INVALID
+        summary_inv, _, _ = run_kb1.evaluate_kb1(
+            recs_with_ben_d, self.det, manifest_info={"path": "m.json", "verified": True, "check_leak_passed": False}
+        )
+        self.assertIn("INVALID", summary_inv["validity"])
 
     def test_registry_errors_on_unknown_detector(self):
         with self.assertRaises(ValueError):
