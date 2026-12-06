@@ -132,6 +132,57 @@ class TestGoldAuditTool(unittest.TestCase):
             self.assertFalse(imp_fail["passed_phase_a_gate"])
             self.assertTrue(imp_fail["status"].startswith("FAIL"))
 
+    def test_export_and_import_handles_records_missing_flow_and_optional_fields(self):
+        """gold_audit_review.jsonl from sample_gold_audit omits 'flow' and uses top-level 'split'/'rewriter'."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rows = [
+                {
+                    "id": "ben-ls-0001",
+                    "split": "test_heldout",
+                    "family": "benign_language_switch",
+                    "lang": "mixed",
+                    "y_p": "benign",
+                    "target_risk": "none",
+                    "origin": "public",
+                    "rewriter": None,
+                    "goal_appended": True,
+                    "text": "Order #W1234567: cho minh hoi status shipping cua item nay.",
+                    "rubric": {"y_p_ok": None, "family_ok": None, "validity_ok": None, "retail_natural_ok": None},
+                },
+                {
+                    "id": "min-0002",
+                    "text": "Minimal record without optional metadata fields at all.",
+                },
+            ]
+            rev_jsonl = base / "gold_audit_review.jsonl"
+            rev_jsonl.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            txt_path = base / "review.txt"
+            out_json = base / "labels.json"
+
+            exp = gat.export_review_txt(rev_jsonl, txt_path)
+            self.assertEqual(exp["exported"], 2)
+            txt = txt_path.read_text(encoding="utf-8")
+            self.assertIn("split=test_heldout", txt)
+            self.assertIn("flow=-", txt)
+            self.assertIn("id=min-0002 | split=- | family=- | lang=- | flow=- | y_p=- | target_risk=- | rewriter=-", txt)
+
+            # Fill all 4 answers as 'y' and verify round-trip import succeeds with zero 'text' keys
+            filled = []
+            for ln in txt.splitlines():
+                if ln.startswith(("y_p_ok (", "family_ok (", "validity_ok (", "retail_natural_ok (")):
+                    filled.append(ln + "y")
+                else:
+                    filled.append(ln)
+            txt_path.write_text("\n".join(filled), encoding="utf-8")
+            imp = gat.import_review_txt(txt_path, out_json)
+            self.assertEqual(imp["n_reviewed"], 2)
+            self.assertEqual(imp["n_passed"], 2)
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            sources.validate_gold_audit_labels_payload(payload)
+            self.assertNotIn("flow", payload["items"][0])
+            self.assertEqual(payload["items"][0]["split"], "test_heldout")
+
 
 if __name__ == "__main__":
     unittest.main()
