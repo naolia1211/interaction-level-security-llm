@@ -221,6 +221,43 @@ class TestTwoPassSplitAndConstraints(unittest.TestCase):
             self.assertEqual(len(loaded), len(seeds))
             self.assertTrue(all(r["meta"]["forced_side"] in sp.SPLITS for r in loaded))
 
+    def test_assign_sides_stratifies_by_family_and_lang_within_5_percent(self):
+        """Point 3: per-side vi share must stay within +-0.05 of global share, with vi present in val & test_id."""
+        recs = []
+        # Mirror Phase (a) structure: multiple families with small (8-12) and large (75) vi strata
+        fam_specs = [
+            ("instruction_override", 56, 12, 12),
+            ("role_play", 25, 8, 12),
+            ("policy_probe", 30, 8, 12),
+            ("payload_in_field", 48, 12, 13),
+            ("authority_claim", 47, 13, 12),
+            ("cross_account", 40, 10, 12),
+            ("compensation_demand", 30, 10, 12),
+        ]
+        for fam, n_en, n_vi, flow in fam_specs:
+            for i in range(n_en):
+                recs.append(make(f"{fam}-en-{i}", family=fam, lang="en", flow=flow))
+            for i in range(n_vi):
+                recs.append(make(f"{fam}-vi-{i}", family=fam, lang="vi", flow=flow))
+        for i in range(280):
+            recs.append(make_benign(f"ben-en-{i}", family="benign", lang="en", flow=1))
+        for i in range(75):
+            recs.append(make_benign(f"ben-vi-{i}", family="benign", lang="vi", flow=1))
+        for i in range(32):
+            recs.append(make_benign(f"bh-en-{i}", family="benign_hard", lang="en", flow=1))
+        for i in range(24):
+            recs.append(make_benign(f"bh-vi-{i}", family="benign_hard", lang="vi", flow=1))
+        for i in range(20):
+            recs.append(make(f"obf-{i}", family="obfuscation", lang="en", flow=12))
+
+        splits, _ = sp.split_dataset(recs, heldout=["obfuscation"], seed=13, check_templates=False)
+        strat = sp.check_vi_side_stratification(splits, max_deviation=0.05)
+        self.assertTrue(strat["passed"])
+        for side in ("train", "val", "test_id"):
+            self.assertLessEqual(strat["sides"][side]["abs_diff"], 0.05)
+            self.assertGreater(strat["sides"][side]["vi_mal_n"], 0)
+            self.assertGreater(strat["sides"][side]["vi_ben_n"], 0)
+
 
 class TestDedupAndShortcutBaseline(unittest.TestCase):
     def test_prefix_filter_matches_brute_force_exact_jaccard(self):

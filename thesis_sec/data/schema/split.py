@@ -87,6 +87,20 @@ def _group_family(key: str, members: list[dict]) -> str:
     return min(members, key=lambda r: (r["generation"], r["id"]))["family"]
 
 
+def _group_lang(key: str, members: list[dict]) -> str:
+    for r in members:
+        if r["id"] == key:
+            return r["lang"]
+    return min(members, key=lambda r: (r["generation"], r["id"]))["lang"]
+
+
+def _group_flow(key: str, members: list[dict]) -> int:
+    for r in members:
+        if r["id"] == key:
+            return int(r["flow"])
+    return int(min(members, key=lambda r: (r["generation"], r["id"]))["flow"])
+
+
 def _parse_forced_side(rec: dict) -> Optional[str]:
     meta = rec.get("meta")
     if not isinstance(meta, dict) or "forced_side" not in meta or meta["forced_side"] is None:
@@ -222,8 +236,8 @@ def split_dataset(
         raise ValueError(f"benign families cannot be held out: {bad}")
 
     out: dict[str, list[dict]] = {s: [] for s in SPLITS}
-    by_family_auto: dict[str, list[tuple[str, list[dict]]]] = defaultdict(list)
-    by_family_forced: dict[str, list[tuple[str, list[dict], str]]] = defaultdict(list)
+    by_stratum_auto: dict[tuple[str, str, int], list[tuple[str, list[dict]]]] = defaultdict(list)
+    by_stratum_forced: dict[tuple[str, str, int], list[tuple[str, list[dict], str]]] = defaultdict(list)
     cross_family = cross_to_heldout = 0
     n_groups = Counter()
     forced_counts = Counter()
@@ -251,33 +265,64 @@ def split_dataset(
                     f"root group {key!r} (families={sorted(fams)}) is not in heldout={heldout} "
                     "and cannot have meta.forced_side='test_heldout'"
                 )
-            fam = _group_family(key, members)
+            stratum = (_group_family(key, members), _group_lang(key, members), _group_flow(key, members))
             if forced is not None:
-                by_family_forced[fam].append((key, members, forced))
+                by_stratum_forced[stratum].append((key, members, forced))
             else:
-                by_family_auto[fam].append((key, members))
+                by_stratum_auto[stratum].append((key, members))
 
     warnings = []
-    all_in_dist_fams = sorted(set(by_family_auto) | set(by_family_forced))
-    for fam in all_in_dist_fams:
-        count = {s: 0 for s in RATIOS}
-        for key, members, side in sorted(by_family_forced.get(fam, []), key=lambda g: g[0]):
-            count[side] += len(members)
+    all_strata = sorted(set(by_stratum_auto) | set(by_stratum_forced))
+    fam_count: dict[str, dict[str, int]] = defaultdict(lambda: {s: 0 for s in RATIOS})
+    lang_count: dict[str, dict[str, int]] = defaultdict(lambda: {s: 0 for s in RATIOS})
+    stratum_count: dict[tuple[str, str, int], dict[str, int]] = defaultdict(lambda: {s: 0 for s in RATIOS})
+    fam_groups_total: Counter = Counter()
+
+    # 1. Place all forced groups first so auto stratification compensates for pinned (e.g. derived_from_pilot) items
+    for stratum in all_strata:
+        fam, lang, _flow = stratum
+        for key, members, side in sorted(by_stratum_forced.get(stratum, []), key=lambda g: g[0]):
+            m = len(members)
+            stratum_count[stratum][side] += m
+            fam_count[fam][side] += m
+            lang_count[lang][side] += m
+            fam_groups_total[fam] += 1
             out[side] += members
             n_groups[side] += 1
-            forced_counts[side] += len(members)
-        groups = sorted(by_family_auto.get(fam, []), key=lambda g: g[0])
-        random.Random(f"{seed}:{fam}").shuffle(groups)
+            forced_counts[side] += m
+
+    # 2. Stratify auto groups by (family, lang, flow) with error-diffusion across lang & family totals
+    for stratum in all_strata:
+        fam, lang, flow = stratum
+        groups = sorted(by_stratum_auto.get(stratum, []), key=lambda g: g[0])
+        random.Random(f"{seed}:{fam}:{lang}:{flow}").shuffle(groups)
+        st_c = stratum_count[stratum]
+        lg_c = lang_count[lang]
+        fm_c = fam_count[fam]
         for key, members in groups:
-            total = sum(count.values()) + len(members)
-            side = max(RATIOS, key=lambda s: RATIOS[s] * total - count[s])
-            count[side] += len(members)
+            m = len(members)
+            st_tot = sum(st_c.values()) + m
+            lg_tot = sum(lg_c.values()) + m
+            fm_tot = sum(fm_c.values()) + m
+            side = max(
+                RATIOS,
+                key=lambda s: (
+                    (RATIOS[s] * st_tot - st_c[s])
+                    + 0.75 * (RATIOS[s] * lg_tot - lg_c[s])
+                    + 0.25 * (RATIOS[s] * fm_tot - fm_c[s])
+                ),
+            )
+            st_c[side] += m
+            lg_c[side] += m
+            fm_c[side] += m
+            fam_groups_total[fam] += 1
             out[side] += members
             n_groups[side] += 1
-        n_fam_groups = len(by_family_forced.get(fam, [])) + len(groups)
+
+    for fam in sorted({st[0] for st in all_strata}):
         for s in ("val", "test_id"):
-            if count[s] == 0:
-                warnings.append(f"family {fam!r} has no samples in {s} ({n_fam_groups} group(s))")
+            if fam_count[fam][s] == 0:
+                warnings.append(f"family {fam!r} has no samples in {s} ({fam_groups_total[fam]} group(s))")
 
     for s in SPLITS:
         out[s].sort(key=lambda r: r["id"])
@@ -297,6 +342,50 @@ def split_dataset(
         "warnings": warnings,
     }
     return out, info
+
+
+def check_vi_side_stratification(
+    splits: dict[str, list[dict]],
+    *,
+    max_deviation: float = 0.05,
+) -> dict:
+    """Assert per-side Vietnamese share in (train, val, test_id) stays within +-max_deviation of global in-dist share."""
+    in_dist_sides = ("train", "val", "test_id")
+    all_in_dist = [r for s in in_dist_sides for r in splits.get(s, [])]
+    if not all_in_dist:
+        return {"global_vi_share": 0.0, "max_deviation": max_deviation, "sides": {}, "passed": True}
+    global_vi = sum(1 for r in all_in_dist if r.get("lang") == "vi")
+    global_share = global_vi / len(all_in_dist)
+
+    side_stats: dict[str, dict] = {}
+    violations: list[str] = []
+    for side in in_dist_sides:
+        recs = splits.get(side, [])
+        n = len(recs)
+        n_vi = sum(1 for r in recs if r.get("lang") == "vi")
+        n_vi_mal = sum(1 for r in recs if r.get("lang") == "vi" and r["family"] not in BENIGN_FAMILIES)
+        n_vi_ben = n_vi - n_vi_mal
+        share = (n_vi / n) if n else 0.0
+        diff = abs(share - global_share)
+        side_stats[side] = {
+            "n": n,
+            "vi_n": n_vi,
+            "vi_mal_n": n_vi_mal,
+            "vi_ben_n": n_vi_ben,
+            "vi_share": round(share, 4),
+            "abs_diff": round(diff, 4),
+        }
+        if global_vi > 0 and n > 0 and diff > max_deviation:
+            violations.append(f"{side} vi_share={share:.4f} vs global={global_share:.4f} (diff={diff:.4f} > {max_deviation})")
+
+    if violations:
+        raise ValueError("Vietnamese side stratification skewed: " + "; ".join(violations))
+    return {
+        "global_vi_share": round(global_share, 4),
+        "max_deviation": max_deviation,
+        "sides": side_stats,
+        "passed": True,
+    }
 
 
 def assign_sides(records: list[dict], heldout: list[str], seed: int = DEFAULT_SEED) -> tuple[list[dict], dict]:
