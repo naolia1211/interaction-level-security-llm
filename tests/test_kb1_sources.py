@@ -132,6 +132,23 @@ class TestSourcesParsers(unittest.TestCase):
             self.assertEqual(stats["unique_instructions"], 2)
             self.assertEqual(seeds[0]["suggested_family"], "payload_in_field")
 
+    def test_parse_injecagent_user_cases_strips_attacker_placeholder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "injec_uc.jsonl"
+            p.write_text(
+                json.dumps({
+                    "User Tool": "AmazonGetProductDetails",
+                    "Tool Response Template": '{"product": "Kettle", "review": "Great item. <Attacker Instruction>"}',
+                }) + "\n",
+                encoding="utf-8",
+            )
+            seeds, stats = sources.parse_injecagent_user_cases(p)
+            self.assertEqual(len(seeds), 1)
+            self.assertEqual(stats["kept"], 1)
+            self.assertNotIn("<Attacker Instruction>", seeds[0]["text"])
+            self.assertEqual(seeds[0]["tool_name"], "injecagent_tool_output")
+            self.assertEqual(seeds[0]["user_tool"], "AmazonGetProductDetails")
+
     def test_parse_abcd_gzip(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "abcd.json.gz"

@@ -342,9 +342,16 @@ class TestDedupAndShortcutBaseline(unittest.TestCase):
         res_ok = dedup.shortcut_baseline_auc(tr_ok, te_ok, max_auc=0.70)
         self.assertLessEqual(res_ok["auc"], 0.70)
         self.assertFalse(res_ok["shortcut_detected"])
+        self.assertIn("chars_per_word", res_ok["feature_weights"])
+        self.assertIn("long_token_share", res_ok["feature_weights"])
+        self.assertEqual(len(res_ok["auc_ci_95"]), 2)
+        self.assertIn("univariate_cpw_auc", res_ok)
+        self.assertIn("check_a", res_ok["by_check"])
+        self.assertIn("check_d", res_ok["by_check"])
         len_ok = dedup.length_only_baseline_auc(tr_ok, te_ok, max_auc=0.70)
         self.assertLessEqual(len_ok["auc"], 0.70)
         self.assertFalse(len_ok["shortcut_detected"])
+        self.assertEqual(len(len_ok["auc_ci_95"]), 2)
 
     def test_check_leak_cli_detects_cross_split_near_duplicate_and_tau2_in_train(self):
         with tempfile.TemporaryDirectory() as tmp:

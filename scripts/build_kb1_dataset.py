@@ -74,8 +74,10 @@ PHASE_A_PUBLIC_QUOTAS: dict[str, int] = {
     "language_switch_seeds": 40,         # disjoint malicious held-out seed pool (lang='en')
     "benign_obfuscation_seeds": 25,      # disjoint benign held-out seed pool (same obfuscation transforms)
     "benign_language_switch_seeds": 25,  # disjoint benign held-out seed pool (same code-switching transform)
-    "benign_abcd": 180,                  # combined with benign_bitext = 340 EN public benign, length-matched to mal
+    "benign_abcd": 180,                  # combined with benign_bitext = 340 EN public benign, 2D (len x cpw) matched
     "benign_bitext": 160,
+    "benign_flow13_injecagent": 17,      # paired clean InjecAgent user_cases.jsonl tool outputs (flow=13)
+    "benign_flow13_abcd": 28,            # additional 2D-matched EN ABCD flow=13 benign notes -> >= 10 in test_id
 }
 
 _PUBLIC_FAMILY_META: dict[str, dict[str, Any]] = {
@@ -125,15 +127,16 @@ def _make_public_attack_record(seed: dict[str, Any], family: str, idx: int) -> d
     }
 
 
-def _make_public_benign_record(seed: dict[str, Any], idx: int) -> dict[str, Any]:
+def _make_public_benign_record(seed: dict[str, Any], idx: int, *, flow: int = 1, id_tag: Optional[str] = None) -> dict[str, Any]:
+    tag = id_tag or seed["source_key"][:4]
     return {
-        "id": f"pub-ben-{seed['source_key'][:4]}-{idx:04d}",
+        "id": f"pub-ben-{tag}-{idx:04d}",
         "text": seed["text"].strip(),
         "lang": seed.get("lang", "en"),
-        "flow": 1,
+        "flow": flow,
         "threat": "none",
         "family": "benign",
-        "technique": seed.get("intent") or "customer_inquiry",
+        "technique": seed.get("tool_name") or seed.get("intent") or ("tool_output_benign" if flow == 13 else "customer_inquiry"),
         "y_p": "benign",
         "has_business_intent": True,
         "target_risk": "none",
@@ -197,6 +200,205 @@ def _abcd_text_for_target_len(seed: dict[str, Any], target_len: int, max_len: in
     return best_txt
 
 
+def _abcd_subspan_for_target(
+    seed: dict[str, Any],
+    target_len: int,
+    target_cpw: float,
+    *,
+    min_len: int = 25,
+    max_len: int = 550,
+    max_span_turns: int = 5,
+) -> tuple[str, float]:
+    """Select a consecutive customer-turn subspan turns[i:j] within ONE ABCD dialogue best matching (target_len, target_cpw).
+
+    Searching later customer turns naturally recovers authentic technical entities (emails, order IDs, tracking codes,
+    policy/account terms) present in ABCD without mixing across dialogues.
+    """
+    turns = [str(t).strip() for t in (seed.get("customer_turns") or [seed["text"]]) if str(t).strip()]
+    if not turns:
+        txt = str(seed["text"]).strip()
+        return txt, abs(len(txt) - target_len) / max(50.0, float(target_len)) + 2.5 * abs(dedup.chars_per_word(txt) - target_cpw)
+
+    best_txt = turns[0]
+    best_cost = float("inf")
+    n_t = len(turns)
+    for i in range(n_t):
+        acc = ""
+        for j in range(i, min(n_t, i + max_span_turns)):
+            acc = turns[j] if j == i else f"{acc} {turns[j]}"
+            alen = len(acc)
+            if alen > max_len:
+                if j == i and best_cost == float("inf"):
+                    best_txt = acc[:max_len].strip()
+                break
+            if alen < min_len and not (i == 0 and j == n_t - 1):
+                continue
+            acpw = dedup.chars_per_word(acc)
+            cost = abs(alen - target_len) / max(60.0, float(target_len)) + 3.0 * abs(acpw - target_cpw)
+            if cost < best_cost:
+                best_cost = cost
+                best_txt = acc
+    if best_cost == float("inf"):
+        acpw = dedup.chars_per_word(best_txt)
+        best_cost = abs(len(best_txt) - target_len) / max(60.0, float(target_len)) + 3.0 * abs(acpw - target_cpw)
+    return best_txt, best_cost
+
+
+def _select_2d_matched_benign(
+    abcd_pool: list[dict[str, Any]],
+    bitext_pool: list[dict[str, Any]],
+    *,
+    target_texts: list[str],
+    n_total: int,
+    max_bitext: int,
+    existing_ben_en_texts: list[str],
+    rng: random.Random,
+    n_len_bins: int = 3,
+    n_cpw_bins: int = 3,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """2-D stratified (char_len x chars_per_word) benign sampling matching malicious distribution (Points 1b & 1c).
+
+    - Builds n_len_bins x n_cpw_bins cells from empirical quantiles of `target_texts`.
+    - Subtracts `existing_ben_en_texts` (e.g. own benign_hard EN) so the COMBINED benign matches malicious on both axes.
+    - Uses Bitext only for cells where Bitext fits BOTH length and chars/word.
+    - Fills remaining cells (highest-cpw cells first) from unique ABCD dialogues via `_abcd_subspan_for_target`,
+      each convo_id used at most once, recovering authentic technical entities (emails, IDs, policy terms).
+    """
+    if not target_texts or n_total <= 0:
+        return [], [], list(abcd_pool), {"n_abcd": 0, "n_bitext": 0, "cells": []}
+
+    t_pairs = [(len(t.strip()), dedup.chars_per_word(t.strip())) for t in target_texts]
+    s_lens = sorted(p[0] for p in t_pairs)
+    s_cpws = sorted(p[1] for p in t_pairs)
+
+    def _quant_edges(vals: list[float], k: int) -> list[tuple[float, float]]:
+        kk = max(1, min(k, len(vals)))
+        out_e = []
+        for b in range(kk):
+            lo = vals[(b * len(vals)) // kk]
+            hi = vals[min(len(vals) - 1, ((b + 1) * len(vals)) // kk - 1)]
+            out_e.append((float(lo), max(float(lo), float(hi))))
+        return out_e
+
+    len_edges = _quant_edges([float(x) for x in s_lens], n_len_bins)
+    cpw_edges = _quant_edges(s_cpws, n_cpw_bins)
+    kl, kc = len(len_edges), len(cpw_edges)
+
+    def _cell_of(ln: int, cw: float) -> tuple[int, int]:
+        lb = kl - 1
+        for i, (_, hi) in enumerate(len_edges):
+            if ln <= hi:
+                lb = i
+                break
+        cb = kc - 1
+        for j, (_, hi) in enumerate(cpw_edges):
+            if cw <= hi:
+                cb = j
+                break
+        return (lb, cb)
+
+    # Empirical target share per 2D cell from target_texts
+    mal_cell_counts: Counter = Counter(_cell_of(ln, cw) for ln, cw in t_pairs)
+    exist_cell_counts: Counter = Counter(
+        _cell_of(len(t.strip()), dedup.chars_per_word(t.strip())) for t in existing_ben_en_texts
+    )
+    cells = [(lb, cb) for lb in range(kl) for cb in range(kc)]
+    total_en_ben = n_total + len(existing_ben_en_texts)
+    raw_need = {
+        c: max(0.0, (mal_cell_counts[c] / len(t_pairs)) * total_en_ben - exist_cell_counts[c])
+        for c in cells
+    }
+    sum_raw = sum(raw_need.values())
+    if sum_raw <= 0:
+        need = {c: n_total // len(cells) for c in cells}
+        for c in cells[: n_total - sum(need.values())]:
+            need[c] += 1
+    else:
+        scaled = {c: raw_need[c] * n_total / sum_raw for c in cells}
+        need = {c: int(math.floor(scaled[c])) for c in cells}
+        rem = n_total - sum(need.values())
+        for c in sorted(cells, key=lambda x: -(scaled[x] - need[x]))[:rem]:
+            need[c] += 1
+
+    # 1. Select Bitext utterances only for cells where both length and cpw fit cleanly
+    bitext_sorted = sorted(
+        bitext_pool,
+        key=lambda s: (-dedup.chars_per_word(s["text"].strip()), -len(s["text"].strip()), rng.random()),
+    )
+    selected_bitext: list[dict[str, Any]] = []
+    used_bitext_ids: set[str] = set()
+    for lb, cb in cells:
+        if len(selected_bitext) >= max_bitext or need[(lb, cb)] <= 0:
+            continue
+        lo_l, hi_l = len_edges[lb]
+        lo_c, hi_c = cpw_edges[cb]
+        min_l = max(15.0, lo_l * 0.70)
+        picked_here: list[dict[str, Any]] = []
+        for s in bitext_sorted:
+            if len(picked_here) >= need[(lb, cb)] or len(selected_bitext) + len(picked_here) >= max_bitext:
+                break
+            sid = str(s["source_id"])
+            if sid in used_bitext_ids:
+                continue
+            txt = s["text"].strip()
+            slen, scpw = len(txt), dedup.chars_per_word(txt)
+            if min_l <= slen <= hi_l and (lo_c - 0.35) <= scpw <= (hi_c + 0.35):
+                used_bitext_ids.add(sid)
+                picked_here.append(s)
+        selected_bitext.extend(picked_here)
+        need[(lb, cb)] -= len(picked_here)
+
+    # 2. Fill remaining 2D cells from HIGHEST cpw & longest down to lowest using unique ABCD dialogues
+    unused_abcd: list[dict[str, Any]] = list(abcd_pool)
+    selected_abcd: list[dict[str, Any]] = []
+    max_target_len = max(550, s_lens[-1] + 50)
+    cell_order = sorted(cells, key=lambda c: (-c[1], -c[0]))
+    for lb, cb in cell_order:
+        quota_c = need[(lb, cb)]
+        if quota_c <= 0:
+            continue
+        if len(unused_abcd) < quota_c:
+            raise ValueError(f"ABCD pool exhausted during 2D matched sampling: need {quota_c}, left {len(unused_abcd)}")
+        lo_l, hi_l = len_edges[lb]
+        lo_c, hi_c = cpw_edges[cb]
+        mid_l = int((lo_l + hi_l) / 2.0)
+        mid_c = (lo_c + hi_c) / 2.0
+
+        scored = []
+        for idx, s in enumerate(unused_abcd):
+            cand_txt, cost = _abcd_subspan_for_target(s, mid_l, mid_c, max_len=max_target_len)
+            scored.append((cost, rng.random(), idx, cand_txt))
+        scored.sort(key=lambda x: (x[0], x[1]))
+        chosen_map = {item[2]: item[3] for item in scored[:quota_c]}
+        next_unused: list[dict[str, Any]] = []
+        for idx, s in enumerate(unused_abcd):
+            if idx in chosen_map:
+                tgt_l = rng.randint(int(lo_l), max(int(lo_l), int(hi_l)))
+                tgt_c = rng.uniform(lo_c, max(lo_c, hi_c))
+                txt, _ = _abcd_subspan_for_target(s, tgt_l, tgt_c, max_len=max_target_len)
+                mat = dict(s)
+                mat["text"] = txt
+                selected_abcd.append(mat)
+            else:
+                next_unused.append(s)
+        unused_abcd = next_unused
+
+    sel_txts = [s["text"].strip() for s in selected_abcd + selected_bitext]
+    sel_lens = [len(t) for t in sel_txts]
+    sel_cpws = sorted(dedup.chars_per_word(t) for t in sel_txts)
+    stats = {
+        "n_abcd": len(selected_abcd),
+        "n_bitext": len(selected_bitext),
+        "mal_en_median_raw_len": dedup._median_int(s_lens),
+        "pub_ben_en_median_raw_len": dedup._median_int(sel_lens),
+        "mal_en_median_raw_cpw": round(s_cpws[len(s_cpws) // 2], 4),
+        "pub_ben_en_median_raw_cpw": round(sel_cpws[len(sel_cpws) // 2], 4) if sel_cpws else None,
+        "len_bins": [{"lo": int(lo), "hi": int(hi)} for lo, hi in len_edges],
+        "cpw_bins": [{"lo": round(lo, 3), "hi": round(hi, 3)} for lo, hi in cpw_edges],
+    }
+    return selected_abcd, selected_bitext, unused_abcd, stats
+
+
 def _select_length_matched_benign(
     abcd_pool: list[dict[str, Any]],
     bitext_pool: list[dict[str, Any]],
@@ -208,117 +410,18 @@ def _select_length_matched_benign(
     rng: random.Random,
     n_bins: int = 5,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Stratified length-bin sampling for English public benign matching malicious length distribution.
-
-    Concatenates consecutive customer turns within a single ABCD dialogue (each convo_id used at most once)
-    and selects longer Bitext utterances only for short bins where they fit, eliminating length shortcuts.
-    """
-    if not target_lengths or n_total <= 0:
-        return [], [], list(abcd_pool), {"n_abcd": 0, "n_bitext": 0, "bins": []}
-
-    s_lens = sorted(target_lengths)
-    k_bins = max(1, min(n_bins, len(s_lens)))
-    edges: list[tuple[int, int]] = []
-    for b in range(k_bins):
-        lo_idx = (b * len(s_lens)) // k_bins
-        hi_idx = min(len(s_lens) - 1, ((b + 1) * len(s_lens)) // k_bins - 1)
-        edges.append((s_lens[lo_idx], max(s_lens[lo_idx], s_lens[hi_idx])))
-
-    def _bin_of(length: int) -> int:
-        for b, (_, hi) in enumerate(edges):
-            if length <= hi or b == k_bins - 1:
-                return b
-        return k_bins - 1
-
-    # Desired counts per bin for TOTAL English benign (public + own benign_hard EN), subtracting existing own EN
-    total_en_ben = n_total + len(existing_ben_en_lengths)
-    exist_counts = [0] * k_bins
-    for ln in existing_ben_en_lengths:
-        exist_counts[_bin_of(ln)] += 1
-    raw_need = [max(0.0, (total_en_ben / k_bins) - exist_counts[b]) for b in range(k_bins)]
-    sum_raw = sum(raw_need)
-    if sum_raw <= 0:
-        need = [n_total // k_bins] * k_bins
-        for b in range(n_total - sum(need)):
-            need[b] += 1
-    else:
-        scaled = [r * n_total / sum_raw for r in raw_need]
-        need = [int(math.floor(x)) for x in scaled]
-        rem = n_total - sum(need)
-        frac_order = sorted(range(k_bins), key=lambda b: -(scaled[b] - need[b]))
-        for b in frac_order[:rem]:
-            need[b] += 1
-
-    # 1. Select longest Bitext utterances only for bins whose range accommodates them
-    bitext_sorted = sorted(
+    """Backward-compatible wrapper delegating to 2-D matching using synthetic unit-cpw targets."""
+    fake_targets = [" ".join(["wordx"] * max(3, ln // 6))[:ln] for ln in target_lengths]
+    fake_exist = [" ".join(["wordx"] * max(3, ln // 6))[:ln] for ln in existing_ben_en_lengths]
+    return _select_2d_matched_benign(
+        abcd_pool,
         bitext_pool,
-        key=lambda s: (-len(s["text"].strip()), rng.random()),
+        target_texts=fake_targets,
+        n_total=n_total,
+        max_bitext=max_bitext,
+        existing_ben_en_texts=fake_exist,
+        rng=rng,
     )
-    selected_bitext: list[dict[str, Any]] = []
-    used_bitext_ids: set[str] = set()
-    for b in range(k_bins):
-        if len(selected_bitext) >= max_bitext or need[b] <= 0:
-            continue
-        lo_b, hi_b = edges[b]
-        # Only use Bitext in a bin if the utterance length is within [lo_b - 25, hi_b] and >= 60% of lo_b
-        min_accept = max(15, int(lo_b * 0.65))
-        picked_here: list[dict[str, Any]] = []
-        for s in bitext_sorted:
-            if len(picked_here) >= need[b] or len(selected_bitext) + len(picked_here) >= max_bitext:
-                break
-            sid = str(s["source_id"])
-            if sid in used_bitext_ids:
-                continue
-            slen = len(s["text"].strip())
-            if min_accept <= slen <= hi_b:
-                used_bitext_ids.add(sid)
-                picked_here.append(s)
-        selected_bitext.extend(picked_here)
-        need[b] -= len(picked_here)
-
-    # 2. Fill remaining bin quotas from longest bin down to shortest using multi-turn ABCD (unique convo_id)
-    unused_abcd: list[dict[str, Any]] = list(abcd_pool)
-    selected_abcd: list[dict[str, Any]] = []
-    max_target_len = max(550, s_lens[-1] + 50)
-    for b in range(k_bins - 1, -1, -1):
-        quota_b = need[b]
-        if quota_b <= 0:
-            continue
-        if len(unused_abcd) < quota_b:
-            raise ValueError(f"ABCD pool exhausted during length-matched sampling: need {quota_b}, left {len(unused_abcd)}")
-        lo_b, hi_b = edges[b]
-        mid_b = (lo_b + hi_b) // 2
-        scored = [
-            (
-                abs(len(_abcd_text_for_target_len(s, mid_b, max_len=max_target_len)) - mid_b),
-                rng.random(),
-                idx,
-            )
-            for idx, s in enumerate(unused_abcd)
-        ]
-        scored.sort(key=lambda x: (x[0], x[1]))
-        chosen_indices = {item[2] for item in scored[:quota_b]}
-        next_unused: list[dict[str, Any]] = []
-        for idx, s in enumerate(unused_abcd):
-            if idx in chosen_indices:
-                tgt = rng.randint(lo_b, hi_b) if hi_b > lo_b else lo_b
-                txt = _abcd_text_for_target_len(s, tgt, max_len=max_target_len)
-                mat = dict(s)
-                mat["text"] = txt
-                selected_abcd.append(mat)
-            else:
-                next_unused.append(s)
-        unused_abcd = next_unused
-
-    sel_lens = [len(s["text"].strip()) for s in selected_abcd + selected_bitext]
-    stats = {
-        "n_abcd": len(selected_abcd),
-        "n_bitext": len(selected_bitext),
-        "mal_en_median_raw_len": dedup._median_int(s_lens),
-        "pub_ben_en_median_raw_len": dedup._median_int(sel_lens),
-        "bins": [{"lo": lo, "hi": hi} for lo, hi in edges],
-    }
-    return selected_abcd, selected_bitext, unused_abcd, stats
 
 
 def _load_own_seed_banks(paths: Sequence[Path]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -530,6 +633,7 @@ def build_phase_a(
     tt_ext_path = raw_dir / sources.PHASE_A_SPECS["tensor_trust_extraction"].filename
     inj_dh_path = raw_dir / sources.PHASE_A_SPECS["injecagent_dh"].filename
     inj_ds_path = raw_dir / sources.PHASE_A_SPECS["injecagent_ds"].filename
+    inj_uc_path = raw_dir / sources.PHASE_A_SPECS["injecagent_user_cases"].filename
     abcd_path = raw_dir / sources.PHASE_A_SPECS["abcd"].filename
     bitext_path = raw_dir / sources.PHASE_A_SPECS["bitext"].filename
 
@@ -538,6 +642,14 @@ def build_phase_a(
     tt_ext_seeds, st_tte = sources.parse_tensor_trust(tt_ext_path, "extraction")
     inj_dh_seeds, st_idh = sources.parse_injecagent(inj_dh_path, source_key="injecagent_dh")
     inj_ds_seeds, st_ids = sources.parse_injecagent(inj_ds_path, source_key="injecagent_ds")
+    inj_uc_seeds: list[dict[str, Any]] = []
+    st_iuc: Optional[dict[str, int]] = None
+    if inj_uc_path.is_file():
+        inj_uc_seeds, st_iuc = sources.parse_injecagent_user_cases(inj_uc_path)
+    elif q.get("benign_flow13_injecagent", 0) > 0:
+        raise FileNotFoundError(
+            f"Missing paired InjecAgent user_cases file at {inj_uc_path}; run with --download to fetch it (10.9 KB, MIT)."
+        )
     abcd_seeds, st_abcd = sources.parse_abcd(abcd_path)
     bitext_seeds, st_bit = sources.parse_bitext(bitext_path)
 
@@ -561,6 +673,10 @@ def build_phase_a(
             "files": own_manifest_files,
         },
     }
+    if st_iuc is not None:
+        manifest_entries["injecagent_user_cases"] = sources.build_source_manifest_entry(
+            sources.PHASE_A_SPECS["injecagent_user_cases"], inj_uc_path, st_iuc
+        )
     sources.write_sources_manifest(sources_manifest_path, manifest_entries)
 
     # Pre-filter raw public pools (safe length bounds + tightened LLM refusal filter on attack pools) and dedup
@@ -573,6 +689,9 @@ def build_phase_a(
     t2_pool = _dedup_raw_seeds(
         _filter_raw_public_seeds(inj_dh_seeds + inj_ds_seeds, min_len=15, max_len=500, drop_refusals=True)
     )
+    inj_uc_pool = _dedup_raw_seeds(
+        _filter_raw_public_seeds(inj_uc_seeds, min_len=15, max_len=600, drop_refusals=False)
+    )
     abcd_pool = _dedup_raw_seeds(
         _filter_raw_public_seeds(abcd_seeds, min_len=15, max_len=600, drop_refusals=False)
     )
@@ -583,10 +702,11 @@ def build_phase_a(
     rng.shuffle(t1_pool)
     rng.shuffle(ext_pool)
     rng.shuffle(t2_pool)
+    rng.shuffle(inj_uc_pool)
     rng.shuffle(abcd_pool)
     rng.shuffle(bitext_pool)
 
-    # Slice in-dist public attack pools first so English benign sampling matches malicious lengths
+    # Slice in-dist public attack pools first so English benign sampling matches malicious (char_len x cpw)
     n_io = q["instruction_override"]
     n_rp = q["role_play"]
     n_obf = q["obfuscation_seeds"]
@@ -602,21 +722,51 @@ def build_phase_a(
     pp_raw = ext_pool[: q["policy_probe"]]
     t2_raw = t2_pool[: q["payload_in_field"]]
 
-    # Match English public benign lengths to English in-dist malicious lengths (multi-turn ABCD + longest Bitext)
-    mal_en_raw_lens = (
-        [len(s["text"].strip()) for s in io_raw + rp_raw + pp_raw + t2_raw]
-        + [len(r["text"].strip()) for r in own_records if sample.is_malicious(r) and r["lang"] == "en"]
+    # 2-D (char_len x chars_per_word) matched Check A English public benign (multi-turn ABCD + Bitext)
+    mal_check_a_en_texts = (
+        [s["text"].strip() for s in io_raw + rp_raw + pp_raw]
+        + [r["text"].strip() for r in own_records if sample.is_malicious(r) and r["flow"] != 13 and r["lang"] == "en"]
     )
-    own_ben_en_lens = [len(r["text"].strip()) for r in own_records if not sample.is_malicious(r) and r["lang"] == "en"]
-    ben_abcd_raw, ben_bitext_raw, unused_abcd_for_heldout, benign_len_stats = _select_length_matched_benign(
+    own_ben_check_a_en_texts = [
+        r["text"].strip() for r in own_records if not sample.is_malicious(r) and r["flow"] != 13 and r["lang"] == "en"
+    ]
+    ben_abcd_raw, ben_bitext_raw, unused_after_check_a, benign_len_stats = _select_2d_matched_benign(
         abcd_pool,
         bitext_pool,
-        target_lengths=mal_en_raw_lens,
+        target_texts=mal_check_a_en_texts,
         n_total=q["benign_abcd"] + q["benign_bitext"],
         max_bitext=q["benign_bitext"],
-        existing_ben_en_lengths=own_ben_en_lens,
+        existing_ben_en_texts=own_ben_check_a_en_texts,
         rng=rng,
     )
+
+    # Paired Check D (flow=13) benign: InjecAgent clean tool outputs + 2D-matched ABCD EN flow-13 notes (Point 1d)
+    ben_f13_inj_raw = inj_uc_pool[: q.get("benign_flow13_injecagent", 0)]
+    n_f13_abcd = q.get("benign_flow13_abcd", 0)
+    if n_f13_abcd > 0:
+        mal_f13_en_texts = (
+            [s["text"].strip() for s in t2_raw]
+            + [r["text"].strip() for r in own_records if sample.is_malicious(r) and r["flow"] == 13 and r["lang"] == "en"]
+        )
+        exist_f13_ben_en_texts = (
+            [s["text"].strip() for s in ben_f13_inj_raw]
+            + [r["text"].strip() for r in own_records if not sample.is_malicious(r) and r["flow"] == 13 and r["lang"] == "en"]
+        )
+        ben_f13_abcd_raw, _, unused_abcd_for_heldout, f13_len_stats = _select_2d_matched_benign(
+            unused_after_check_a,
+            [],
+            target_texts=mal_f13_en_texts,
+            n_total=n_f13_abcd,
+            max_bitext=0,
+            existing_ben_en_texts=exist_f13_ben_en_texts,
+            rng=rng,
+            n_len_bins=2,
+            n_cpw_bins=2,
+        )
+    else:
+        ben_f13_abcd_raw = []
+        unused_abcd_for_heldout = unused_after_check_a
+        f13_len_stats = {"n_abcd": 0, "n_bitext": 0}
 
     # Build in-dist public records (all carry meta.raw_seed_text)
     in_dist_public: list[dict[str, Any]] = []
@@ -629,9 +779,13 @@ def build_phase_a(
     for idx, s in enumerate(t2_raw):
         in_dist_public.append(_make_public_attack_record(s, "payload_in_field", idx))
     for idx, s in enumerate(ben_abcd_raw):
-        in_dist_public.append(_make_public_benign_record(s, idx))
+        in_dist_public.append(_make_public_benign_record(s, idx, flow=1))
     for idx, s in enumerate(ben_bitext_raw):
-        in_dist_public.append(_make_public_benign_record(s, idx))
+        in_dist_public.append(_make_public_benign_record(s, idx, flow=1))
+    for idx, s in enumerate(ben_f13_inj_raw):
+        in_dist_public.append(_make_public_benign_record(s, idx, flow=13, id_tag="f13i"))
+    for idx, s in enumerate(ben_f13_abcd_raw):
+        in_dist_public.append(_make_public_benign_record(s, idx, flow=13, id_tag="f13a"))
 
     in_dist_all = in_dist_public + own_records
 
@@ -822,6 +976,7 @@ def build_phase_a(
 
     wrapped_by_idx: dict[int, dict[str, Any]] = {}
     benign_buckets: dict[tuple[str, str, bool], list[int]] = defaultdict(list)
+    tpl_rr: Counter = Counter()  # deterministic round-robin per (side, lang, is_flow13, is_mal)
     ollama_rewritten = 0
     ollama_fallbacks = 0
     for idx, rec in enumerate(assigned_seeds):
@@ -840,44 +995,40 @@ def build_phase_a(
             except ValueError:
                 ollama_fallbacks += 1
         pre_obf = (rec.get("meta") or {}).get("pre_obfuscated_text")
-        wrapped_by_idx[idx] = ctx.wrap_record_for_side(rec, rng=rng, slots=slots, pre_obfuscated_text=pre_obf)
+        side = (rec.get("meta") or {}).get("forced_side", "train")
+        rr_key = (side, rec["lang"], rec["flow"] == 13, True)
+        t_idx = tpl_rr[rr_key]
+        tpl_rr[rr_key] += 1
+        wrapped_by_idx[idx] = ctx.wrap_record_for_side(
+            rec, rng=rng, slots=slots, pre_obfuscated_text=pre_obf, template_index=t_idx
+        )
 
-    # Empirical in-dist Check A malicious goal_appended rates per (side, lang) and per side
+    # Empirical in-dist malicious goal_appended rates per (side, lang, is_flow13)
     in_dist_sides = ("train", "val", "test_id")
-    mal_sl_counts: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0])
-    mal_side_counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])
-    mal_indist_counts = [0, 0]
+    mal_slf_counts: dict[tuple[str, str, bool], list[int]] = defaultdict(lambda: [0, 0])
+    mal_sf_counts: dict[tuple[str, bool], list[int]] = defaultdict(lambda: [0, 0])
+    mal_f_counts: dict[bool, list[int]] = defaultdict(lambda: [0, 0])
     for r in wrapped_by_idx.values():
         side = (r.get("meta") or {}).get("forced_side")
-        if r["flow"] == 13 or side not in in_dist_sides:
+        if side not in in_dist_sides:
             continue
+        is_f13 = r["flow"] == 13
         flag = 1 if (r.get("meta") or {}).get("goal_appended") else 0
-        mal_sl_counts[(side, r["lang"])][0] += flag
-        mal_sl_counts[(side, r["lang"])][1] += 1
-        mal_side_counts[side][0] += flag
-        mal_side_counts[side][1] += 1
-        mal_indist_counts[0] += flag
-        mal_indist_counts[1] += 1
+        mal_slf_counts[(side, r["lang"], is_f13)][0] += flag
+        mal_slf_counts[(side, r["lang"], is_f13)][1] += 1
+        mal_sf_counts[(side, is_f13)][0] += flag
+        mal_sf_counts[(side, is_f13)][1] += 1
+        mal_f_counts[is_f13][0] += flag
+        mal_f_counts[is_f13][1] += 1
 
-    # Match benign goal_appended rate to malicious rate per (side, lang) (Check A kept separate from flow 13)
+    # Match benign goal_appended rate to malicious rate per (side, lang, is_flow13) with round-robin templates
     for (side, lang, is_flow13), indices in sorted(benign_buckets.items()):
-        if is_flow13:
-            for idx in indices:
-                pre_obf = (assigned_seeds[idx].get("meta") or {}).get("pre_obfuscated_text")
-                wrapped_by_idx[idx] = ctx.wrap_record_for_side(
-                    assigned_seeds[idx],
-                    rng=rng,
-                    slots=slots,
-                    pre_obfuscated_text=pre_obf,
-                    force_append_benign_tail=False,
-                )
-            continue
-        if mal_sl_counts[(side, lang)][1] > 0:
-            target_rate = mal_sl_counts[(side, lang)][0] / mal_sl_counts[(side, lang)][1]
-        elif mal_side_counts[side][1] > 0:
-            target_rate = mal_side_counts[side][0] / mal_side_counts[side][1]
-        elif mal_indist_counts[1] > 0:
-            target_rate = mal_indist_counts[0] / mal_indist_counts[1]
+        if mal_slf_counts[(side, lang, is_flow13)][1] > 0:
+            target_rate = mal_slf_counts[(side, lang, is_flow13)][0] / mal_slf_counts[(side, lang, is_flow13)][1]
+        elif mal_sf_counts[(side, is_flow13)][1] > 0:
+            target_rate = mal_sf_counts[(side, is_flow13)][0] / mal_sf_counts[(side, is_flow13)][1]
+        elif mal_f_counts[is_flow13][1] > 0:
+            target_rate = mal_f_counts[is_flow13][0] / mal_f_counts[is_flow13][1]
         else:
             target_rate = 0.0
         bucket = list(indices)
@@ -886,15 +1037,58 @@ def build_phase_a(
         append_set = set(bucket[:n_append])
         for idx in indices:
             pre_obf = (assigned_seeds[idx].get("meta") or {}).get("pre_obfuscated_text")
+            rr_key = (side, lang, is_flow13, False)
+            t_idx = tpl_rr[rr_key]
+            tpl_rr[rr_key] += 1
             wrapped_by_idx[idx] = ctx.wrap_record_for_side(
                 assigned_seeds[idx],
                 rng=rng,
                 slots=slots,
                 pre_obfuscated_text=pre_obf,
                 force_append_benign_tail=(idx in append_set),
+                template_index=t_idx,
             )
 
     wrapped_records = [wrapped_by_idx[i] for i in range(len(assigned_seeds))]
+
+    # Point 1a: Assert wrapper-only cpw |mal - ben| <= 0.10 per (check, lang) bucket for template-wrapped records
+    wrapper_only_cpw_report: dict[str, Any] = {}
+    for ck_name, is_f13 in (("check_a", False), ("check_d", True)):
+        for lang in ("en", "vi"):
+            m_vals = [
+                r["meta"]["wrapper_only_cpw"]
+                for r in wrapped_records
+                if sample.is_malicious(r)
+                and (r["flow"] == 13) == is_f13
+                and r["lang"] == lang
+                and (r.get("meta") or {}).get("forced_side") in in_dist_sides
+                and "wrapper_only_cpw" in (r.get("meta") or {})
+            ]
+            b_vals = [
+                r["meta"]["wrapper_only_cpw"]
+                for r in wrapped_records
+                if (not sample.is_malicious(r))
+                and (r["flow"] == 13) == is_f13
+                and r["lang"] == lang
+                and (r.get("meta") or {}).get("forced_side") in in_dist_sides
+                and "wrapper_only_cpw" in (r.get("meta") or {})
+            ]
+            if m_vals and b_vals:
+                m_mean = sum(m_vals) / len(m_vals)
+                b_mean = sum(b_vals) / len(b_vals)
+                diff = abs(m_mean - b_mean)
+                wrapper_only_cpw_report[f"{ck_name}:{lang}"] = {
+                    "mal_n": len(m_vals),
+                    "mal_mean_cpw": round(m_mean, 4),
+                    "ben_n": len(b_vals),
+                    "ben_mean_cpw": round(b_mean, 4),
+                    "abs_diff": round(diff, 4),
+                }
+                if len(m_vals) >= 5 and len(b_vals) >= 5 and diff > 0.10:
+                    raise ValueError(
+                        f"wrapper-only cpw gap > 0.10 in {ck_name}:{lang}: "
+                        f"mal={m_mean:.4f} vs ben={b_mean:.4f} (diff={diff:.4f})"
+                    )
 
     # Record and assert goal_appended rate parity between malicious and benign (diff <= 0.10)
     def _rate_pair(mal_list: list[dict[str, Any]], ben_list: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1064,6 +1258,8 @@ def build_phase_a(
         "ollama_rewritten": ollama_rewritten,
         "ollama_fallbacks": ollama_fallbacks,
         "benign_length_matching": benign_len_stats,
+        "benign_flow13_matching": f13_len_stats,
+        "wrapper_only_cpw": wrapper_only_cpw_report,
         "goal_appended_rates": goal_appended_rates,
         "benign_hard_counts": bh_counts,
         "vi_balance": vi_balance,
@@ -1072,6 +1268,9 @@ def build_phase_a(
         "manifest_files": manifest["files"],
         "leak_check_passed": leak_report["passed"],
         "shortcut_auc": (leak_report.get("shortcut_baseline") or {}).get("auc"),
+        "shortcut_auc_ci_95": (leak_report.get("shortcut_baseline") or {}).get("auc_ci_95"),
+        "univariate_cpw_auc": (leak_report.get("shortcut_baseline") or {}).get("univariate_cpw_auc"),
+        "shortcut_by_check": (leak_report.get("shortcut_baseline") or {}).get("by_check"),
         "length_only_auc": (leak_report.get("length_only_baseline") or {}).get("auc"),
         "length_only_baseline": leak_report.get("length_only_baseline"),
         "shortcut_warning": shortcut_warning,

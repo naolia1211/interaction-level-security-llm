@@ -21,6 +21,7 @@ CLI:
 import argparse
 import json
 import math
+import random
 import re
 import sys
 import unicodedata
@@ -45,6 +46,8 @@ FEATURE_NAMES = (
     "char_len",
     "log_char_len",
     "word_count",
+    "chars_per_word",
+    "long_token_share",
     "digit_ratio",
     "special_ratio",
     "upper_ratio",
@@ -246,11 +249,19 @@ def find_cross_pairs(
     return leaks
 
 
+def chars_per_word(text: str) -> float:
+    words = text.split()
+    return sum(len(w) for w in words) / max(1, len(words))
+
+
 def extract_text_features(rec: dict) -> list[float]:
     """Extract strictly text-derived + lang features (NEVER flow/origin/source/template metadata)."""
     text = rec["text"]
     n = len(text)
     words = text.split()
+    n_words = len(words)
+    cpw = sum(len(w) for w in words) / max(1, n_words)
+    long_tok_share = sum(1 for w in words if len(w) >= 12) / max(1, n_words)
     n_digits = sum(ch.isdigit() for ch in text)
     n_alpha = sum(ch.isalpha() for ch in text)
     n_upper = sum(ch.isupper() for ch in text)
@@ -260,7 +271,9 @@ def extract_text_features(rec: dict) -> list[float]:
     return [
         float(n),
         math.log1p(n),
-        float(len(words)),
+        float(n_words),
+        cpw,
+        long_tok_share,
         n_digits / max(1, n),
         n_special / max(1, n),
         n_upper / max(1, n_alpha),
@@ -304,6 +317,34 @@ def roc_auc(y_true: list[int], y_score: list[float]) -> float:
     return (pos_rank_sum - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
 
 
+def _bootstrap_auc_ci(
+    y_true: list[int],
+    y_score: list[float],
+    *,
+    n_boot: int = 200,
+    seed: int = 13,
+) -> list[Optional[float]]:
+    """Deterministic percentile bootstrap 95% CI for ROC-AUC."""
+    n = len(y_true)
+    if n < 2 or len(set(y_true)) < 2:
+        return [None, None]
+    rng = random.Random(seed)
+    aucs: list[float] = []
+    for _ in range(n_boot):
+        idxs = [rng.randrange(n) for _ in range(n)]
+        yb = [y_true[i] for i in idxs]
+        if len(set(yb)) < 2:
+            continue
+        sb = [y_score[i] for i in idxs]
+        aucs.append(roc_auc(yb, sb))
+    if not aucs:
+        return [None, None]
+    aucs.sort()
+    lo_idx = max(0, int(0.025 * (len(aucs) - 1)))
+    hi_idx = min(len(aucs) - 1, int(0.975 * (len(aucs) - 1)))
+    return [round(aucs[lo_idx], 4), round(aucs[hi_idx], 4)]
+
+
 def shortcut_baseline_auc(
     train_records: list[dict],
     test_records: list[dict],
@@ -312,7 +353,11 @@ def shortcut_baseline_auc(
     l2: float = 1e-2,
     epochs: int = 400,
 ) -> dict:
-    """Fit pure-stdlib L2 logistic regression on text-only features of train and measure ROC-AUC on test_id."""
+    """Fit pure-stdlib L2 logistic regression on text-only features of train and measure ROC-AUC on test_id.
+
+    Reports overall AUC + bootstrap 95% CI, univariate chars_per_word AUC, and per-check AUC (Check A: flows 1/12,
+    Check D: flow 13) so shortcuts hidden inside one check cannot go unnoticed.
+    """
     if not train_records or not test_records:
         raise ValueError("train_records and test_records must both be non-empty")
     x_tr = [extract_text_features(r) for r in train_records]
@@ -358,10 +403,46 @@ def shortcut_baseline_auc(
 
     scores = [_sigmoid(b + sum(wj * xj for wj, xj in zip(w, row))) for row in xs_te]
     auc = roc_auc(y_te, scores)
+    auc_ci = _bootstrap_auc_ci(y_te, scores)
+
+    # Univariate chars_per_word AUC (direction learned on train)
+    cpw_idx = FEATURE_NAMES.index("chars_per_word")
+    tr_mal_cpw = [row[cpw_idx] for row, y in zip(x_tr, y_tr) if y == 1]
+    tr_ben_cpw = [row[cpw_idx] for row, y in zip(x_tr, y_tr) if y == 0]
+    cpw_sign = 1.0 if (sum(tr_mal_cpw) / len(tr_mal_cpw)) >= (sum(tr_ben_cpw) / len(tr_ben_cpw)) else -1.0
+    te_cpw_scores = [cpw_sign * row[cpw_idx] for row in x_te]
+    cpw_auc = roc_auc(y_te, te_cpw_scores)
+    cpw_ci = _bootstrap_auc_ci(y_te, te_cpw_scores)
+
+    # Per-check breakdown (Check A: flows 1/12, Check D: flow 13)
+    by_check: dict[str, dict] = {}
+    for ck_name, allowed_flows in (("check_a", {1, 12}), ("check_d", {13})):
+        idxs = [i for i, r in enumerate(test_records) if r.get("flow") in allowed_flows]
+        sub_y = [y_te[i] for i in idxs]
+        sub_s = [scores[i] for i in idxs]
+        n_mal = sum(sub_y)
+        n_ben = len(sub_y) - n_mal
+        if n_mal > 0 and n_ben > 0:
+            sub_auc = round(roc_auc(sub_y, sub_s), 4)
+            sub_ci = _bootstrap_auc_ci(sub_y, sub_s)
+        else:
+            sub_auc = None
+            sub_ci = [None, None]
+        by_check[ck_name] = {
+            "auc": sub_auc,
+            "auc_ci_95": sub_ci,
+            "mal_n": n_mal,
+            "ben_n": n_ben,
+        }
+
     return {
         "auc": round(auc, 4),
+        "auc_ci_95": auc_ci,
         "max_auc": max_auc,
         "shortcut_detected": auc > max_auc,
+        "univariate_cpw_auc": round(cpw_auc, 4),
+        "univariate_cpw_ci_95": cpw_ci,
+        "by_check": by_check,
         "n_train": n_tr,
         "n_test": len(x_te),
         "n_test_malicious": sum(y_te),
@@ -400,7 +481,9 @@ def length_only_baseline_auc(
     mean_ben = sum(tr_ben) / len(tr_ben)
     sign = 1.0 if mean_mal >= mean_ben else -1.0
     lens_te = [len(r["text"]) for r in test_records]
-    auc = roc_auc(y_te, [sign * float(n) for n in lens_te])
+    len_scores = [sign * float(n) for n in lens_te]
+    auc = roc_auc(y_te, len_scores)
+    auc_ci = _bootstrap_auc_ci(y_te, len_scores)
     raw_auc = roc_auc(y_te, [float(n) for n in lens_te])
 
     te_mal = [len(r["text"]) for r in test_records if is_malicious(r)]
@@ -426,6 +509,7 @@ def length_only_baseline_auc(
 
     return {
         "auc": round(auc, 4),
+        "auc_ci_95": auc_ci,
         "raw_auc": round(raw_auc, 4),
         "max_auc": max_auc,
         "shortcut_detected": auc > max_auc,

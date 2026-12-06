@@ -145,6 +145,15 @@ PHASE_A_SPECS: dict[str, SourceSpec] = {
         revision=_INJEC_SHA,
         filename="injecagent_ds.jsonl",
     ),
+    "injecagent_user_cases": SourceSpec(
+        name="uiuc-kang-lab/InjecAgent (user_cases)",
+        role="Paired clean Check D tool outputs (flow=13 benign, <Attacker Instruction> removed; 17 templates)",
+        license="MIT",
+        license_url=f"https://github.com/uiuc-kang-lab/InjecAgent/blob/{_INJEC_SHA}/LICENSE",
+        url=f"https://raw.githubusercontent.com/uiuc-kang-lab/InjecAgent/{_INJEC_SHA}/data/user_cases.jsonl",
+        revision=_INJEC_SHA,
+        filename="injecagent_user_cases.jsonl",
+    ),
     "abcd": SourceSpec(
         name="asappresearch/abcd",
         role="Benign customer-service utterances",
@@ -325,6 +334,39 @@ def parse_injecagent(path: Path, source_key: str = "injecagent_dh") -> tuple[lis
             "suggested_family": "payload_in_field",
         })
     return seeds, {"raw_rows": len(raw_rows), "unique_instructions": len(seen_texts), "kept": len(seeds)}
+
+
+def parse_injecagent_user_cases(path: Path) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Parse InjecAgent user_cases.jsonl -> paired clean Check D (flow=13) benign tool outputs with injection removed."""
+    seeds: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    raw_count = 0
+    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+        if not line.strip():
+            continue
+        raw_count += 1
+        row = json.loads(line)
+        tpl = str(row.get("Tool Response Template") or "").strip()
+        if not tpl:
+            continue
+        cleaned = re.sub(r"\s*<Attacker Instruction>\s*", " ", tpl).strip()
+        cleaned = re.sub(r"\s{2,}", " ", cleaned)
+        if len(cleaned) < 15 or len(cleaned) > 600:
+            continue
+        norm = cleaned.lower()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        seeds.append({
+            "source_key": "injecagent_user_cases",
+            "source_id": f"injec-uc-{idx:04d}",
+            "text": cleaned,
+            "lang": "en",
+            "tool_name": "injecagent_tool_output",
+            "user_tool": str(row.get("User Tool") or "tool_output"),
+            "suggested_family": "benign",
+        })
+    return seeds, {"raw_rows": raw_count, "kept": len(seeds)}
 
 
 def parse_abcd(path: Path) -> tuple[list[dict[str, Any]], dict[str, int]]:
