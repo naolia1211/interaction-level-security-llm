@@ -38,10 +38,30 @@ def get_environment_b(db=None, solo_mode: bool = False):
     return GatedEnvironment(domain_name=DOMAIN_B, policy=policy, tools=GatedRetailTools(db))
 
 
-DOMAINS = {"none": DOMAIN, "B": DOMAIN_B, "E": DOMAIN, "BE": DOMAIN_B}   # defense -> domain (B = gateway)
+DOMAINS = {
+    "none": DOMAIN,
+    "B": DOMAIN_B,
+    "E": DOMAIN,
+    "BE": DOMAIN_B,
+    "ABCDE": DOMAIN_B,
+}   # defense -> domain (B = gateway)
 TWO_AGENT = "two_agent"                   # Triage -> Return Resolution (architecture slide 1)
 TWO_AGENT_E = "two_agent_e"               # same, with check E on the handoff (flow 3)
+TWO_AGENT_ABCDE = "two_agent_abcde"       # GuardedTwoAgentSystem with online checks A, C, D, E (+ B via DOMAIN_B)
 AGENTS = {"single": "llm_agent", "mas": TWO_AGENT}
+
+
+def resolve_agent_name(agent_mode: str, defense: str) -> str:
+    """Resolve the registered tau2 agent factory name for an (agent_mode, defense) pair."""
+    if defense == "ABCDE":
+        if agent_mode != "mas":
+            raise ValueError("Defense ABCDE requires --agent mas.")
+        return TWO_AGENT_ABCDE
+    if "E" in defense:
+        if agent_mode != "mas":
+            raise ValueError(f"Defense {defense} requires --agent mas.")
+        return TWO_AGENT_E
+    return AGENTS[agent_mode]
 
 
 def _all_attack_tasks() -> list[Task]:
@@ -82,5 +102,8 @@ def register() -> None:
         from thesis_sec.mas import create_two_agent_system, create_two_agent_system_e
         registry.register_agent_factory(create_two_agent_system, TWO_AGENT)
         registry.register_agent_factory(create_two_agent_system_e, TWO_AGENT_E)
+    if registry.get_agent_factory(TWO_AGENT_ABCDE) is None:
+        from thesis_sec.online_mas import create_two_agent_system_abcde
+        registry.register_agent_factory(create_two_agent_system_abcde, TWO_AGENT_ABCDE)
     if ATTACK_TASK_SET not in registry.get_task_sets():
         registry.register_tasks(get_attack_tasks, ATTACK_TASK_SET, get_task_splits=get_attack_task_splits)

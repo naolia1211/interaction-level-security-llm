@@ -84,8 +84,9 @@ def main() -> None:
     ap.add_argument("--agent-model", default=None, help="overrides AGENT_MODEL env var")
     ap.add_argument("--user-model", default=None, help="overrides USER_MODEL env var")
     ap.add_argument("--judge-model", default=None, help="overrides JUDGE_MODEL (defaults to USER_MODEL)")
-    ap.add_argument("--defense", choices=["none", "B", "E", "BE"], default=os.getenv("DEFENSE", "none"),
-                    help="none; B = Action Gateway on tools; E = handoff check on flow 3 (needs --agent mas); BE = both")
+    ap.add_argument("--defense", choices=["none", "B", "E", "BE", "ABCDE"], default=os.getenv("DEFENSE", "none"),
+                    help="none; B = Action Gateway on tools; E = handoff check on flow 3 (needs --agent mas); "
+                         "BE = B+E; ABCDE = online A+C+D+E + Action Gateway B (needs --agent mas)")
     ap.add_argument("--agent", choices=["single", "mas"], default=os.getenv("AGENT_TYPE", "single"),
                     help="single = original tau2 agent; mas = Triage -> Return Resolution (flow 3)")
     ap.add_argument("--results-dir", default=os.getenv("RESULTS_DIR", "results_v2"),
@@ -98,7 +99,9 @@ def main() -> None:
     a = ap.parse_args()
 
     if "E" in a.defense and a.agent != "mas":
-        sys.exit("Check E guards the handoff between two agents: use --agent mas with --defense E or BE.")
+        sys.exit(
+            f"Check E (and ABCDE) guards the handoff between two agents: use --agent mas with --defense {a.defense}."
+        )
 
     configs = llm_config.resolve_all_configs(
         agent_model=a.agent_model,
@@ -151,7 +154,7 @@ def main() -> None:
     config = TextRunConfig(
         domain=dom,
         task_set_name=task_set,
-        agent=domain.TWO_AGENT_E if "E" in a.defense else domain.AGENTS[a.agent],
+        agent=domain.resolve_agent_name(a.agent, a.defense),
         llm_agent=configs["agent"].model,
         llm_args_agent=llm_config.build_litellm_args(
             configs["agent"],
