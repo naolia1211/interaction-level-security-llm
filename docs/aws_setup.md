@@ -14,7 +14,7 @@
 | `g6e.xlarge` | 1 × NVIDIA L40S (48 GB VRAM) | *(kiểm tra khả dụng tại `ap-southeast-2` — `g6e` chưa chắc có ở Sydney)* | Chạy đồng thời `Qwen/Qwen3-8B` + `Qwen3Guard-Gen-4B` + `trainer` (nếu có sẵn) |
 
 - Ước tính ~150 giờ GPU cho KB2–KB7: ~$158 (`g6.xlarge` tại `ap-southeast-2`).
-- **Lưu ý giới hạn chi tiêu cứng:** Tài khoản hiện đặt giới hạn chi tiêu cứng **$20 / tháng** — **cần nâng giới hạn này trước khi chạy các đợt GPU dài** (vẫn giữ Budgets & cảnh báo để tránh vượt ngân sách ngoài ý muốn).
+- **Lưu ý giới hạn chi tiêu cứng:** Tài khoản đã đặt giới hạn chi tiêu cứng **$50 USD / tháng** (chạm trần dự án sẽ tự tạm dừng; vẫn giữ AWS Budgets gửi cảnh báo email `50% / 80% / 100%`, không cần cài thêm CloudWatch alarm hay Budget Action).
 - **Spot instance** rẻ hơn nhưng có thể bị thu hồi bất ngờ — chỉ dùng cho job đã có checkpoint (`--resume` / lưu checkpoint định kỳ).
 
 ---
@@ -24,7 +24,7 @@
 - [ ] Đăng ký tài khoản tại `https://aws.amazon.com` (email, thẻ thanh toán quốc tế, xác minh SĐT), chọn gói hỗ trợ **Basic (miễn phí)**.
 - [ ] Đăng nhập tài khoản **root** → **bật MFA** bằng ứng dụng Authenticator. **Không tạo access key cho root.**
 - [ ] Tạo tài khoản dùng hằng ngày qua **IAM Identity Center** (khuyến nghị) hoặc **IAM User** với quyền `AdministratorAccess`, **bật MFA**. Từ bước này trở đi **không dùng root**.
-- [ ] Vào **Billing and Cost Management → Budgets**: tạo Monthly Cost Budget và bật cảnh báo email ở **50%**, **80%**, **100%**. *(Hiện tại tài khoản đang có giới hạn chi tiêu cứng **$20 / tháng** — nhớ nâng lên phù hợp trước khi chạy thực nghiệm GPU dài ở KB2–KB7.)*
+- [ ] Vào **Billing and Cost Management → Budgets**: tạo Monthly Cost Budget và bật cảnh báo email ở **50%**, **80%**, **100%**. *(Tài khoản đã có giới hạn chi tiêu cứng **$50 USD / tháng** — chạm trần dự án sẽ tự tạm dừng.)*
 - [ ] Bật **Cost Anomaly Detection** (nếu khả dụng trên tài khoản).
 - [ ] Cố định region **`ap-southeast-2` (Sydney)** cho mọi thao tác bên dưới.
   > **Trạng thái tài khoản AWS thực tế:** Tài khoản đã nâng từ Free Plan lên **Paid plan**, **KHÔNG** bật `"advanced features"` / AWS Organizations (giữ cấu hình đơn giản, hoạt động cố định tại region **`ap-southeast-2` Sydney**). Do đó mọi bước xin quota, tạo Key Pair, Security Group và Launch Instance đều thực hiện tại **`ap-southeast-2`**.
@@ -80,9 +80,13 @@ Host thesis-gpu
   - **AMI:** Tìm `"Deep Learning"` trong AMI Catalog → chọn **Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04/24.04)** (có sẵn NVIDIA driver, CUDA và Docker).
   - **Instance type:** `g6.xlarge` (L4 24 GB — ưu tiên tại Sydney; kiểm tra thêm `g6e.xlarge` nếu có sẵn tại `ap-southeast-2`).
   - **Key pair:** `thesis-gpu`.
-  - **Network / Security group:** chọn `thesis-gpu-ssh`.
-  - **Storage (EBS):** **`150 GiB` `gp3`** (đủ chứa image vLLM, cache Hugging Face `Qwen/Qwen3-8B` + `Qwen3Guard-Gen-4B`, và `results_v2/`).
-  - **Shutdown behavior (Advanced details):** xác nhận là **`Stop`** (mặc định với ổ EBS; đảm bảo `shutdown -h now` chỉ Stop chứ không Terminate).
+  - **Network / Security group:** chọn `thesis-gpu-ssh` (Auto-assign public IP = Enable; **KHÔNG tạo/gắn Elastic IP**).
+  - **Storage (EBS):** **`150 GiB` `gp3`**, bật **Encrypted = Yes** (AWS managed KMS key mặc định; đủ chứa image vLLM, cache Hugging Face `Qwen/Qwen3-8B` + `Qwen3Guard-Gen-4B`, và `results_v2/`).
+  - **Advanced details (hardening bắt buộc):**
+    - **IAM instance profile:** **None** (không gắn IAM role).
+    - **Shutdown behavior:** **`Stop`** (đảm bảo `shutdown -h now` chỉ Stop chứ không Terminate).
+    - **Termination protection:** **Enable** (chống xoá nhầm máy và ổ EBS).
+    - **Metadata version (IMDS):** **V2 only (token required)**.
 - [ ] Nếu AWS báo `InsufficientInstanceCapacity`: chọn **Availability Zone** khác trong `ap-southeast-2` hoặc thử lại sau.
 
 ---
@@ -92,9 +96,10 @@ Host thesis-gpu
 ### 1. Bật máy & kiểm tra lần đầu
 - [ ] Trên AWS Console: **EC2 → Instances → chọn `thesis-gpu` → Instance state → Start instance**.
 - [ ] Lấy Public IPv4 mới, cập nhật `HostName` trong `~/.ssh/config` trên Mac.
-- [ ] Kết nối SSH:
+- [ ] Kết nối SSH và đặt ngay lưới an toàn 4 giờ ở đầu mỗi phiên (huỷ bằng `sudo shutdown -c` nếu cần gia hạn):
   ```bash
   ssh thesis-gpu
+  sudo shutdown -h +240
   ```
 - [ ] Clone repo (repo **public** nên clone trực tiếp bằng HTTPS; không cần deploy key):
   ```bash
@@ -128,17 +133,18 @@ Host thesis-gpu
 > **Tag `vllm/vllm-openai:v0.11.0` trong `docker/docker-compose.yml` là TẠM.**
 > Kết quả kiểm tra trên Ollama (`qwen3:4b-instruct-2507-q4_K_M`) trên Mac **không thay thế** cho bước kiểm tra `Qwen/Qwen3-8B` (bản hybrid) trên vLLM.
 
-- [ ] Xác nhận đúng image vLLM hỗ trợ `--default-chat-template-kwargs`, `--tool-call-parser hermes`, và kiểm tra giới hạn VRAM KV cache trên L4 24 GB (`--max-model-len` / `--gpu-memory-utilization`):
+- [ ] Xác nhận đúng image vLLM hỗ trợ các cờ đang ghim trong `docker/docker-compose.yml` (`--default-chat-template-kwargs`, `--tool-call-parser hermes`, `--max-model-len 16384`, `--gpu-memory-utilization 0.90`, `--max-num-seqs 8`, và `--kv-cache-dtype fp8` dự phòng):
   ```bash
   docker run --rm --entrypoint vllm vllm/vllm-openai:v0.11.0 serve --help \
-    | grep -E "default-chat-template-kwargs|tool-call-parser|max-model-len|gpu-memory-utilization"
+    | grep -E "default-chat-template-kwargs|tool-call-parser|max-model-len|gpu-memory-utilization|kv-cache-dtype|max-num-seqs"
   ```
-  Nếu phiên bản này thiếu cờ nào: nâng tag `vllm/vllm-openai` sang bản mới hơn, hoặc bỏ `--default-chat-template-kwargs` ở server và dựa vào `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` đã có sẵn trong `thesis_sec/llm_config.py`. Ngoài ra, `Qwen/Qwen3-8B` BF16 (~16 GB trọng số) có `max_position_embeddings = 40960` mặc định: nếu vLLM báo thiếu bộ nhớ KV cache trên L4 24 GB (đặc biệt khi chạy `concurrency = 2..4`), bổ sung `--max-model-len 16384 --gpu-memory-utilization 0.90` vào service `llm` trong `docker/docker-compose.yml` và xác minh lại ở bước smoke 3b.
-- [ ] Khởi động stack GPU:
+  Nếu phiên bản này thiếu cờ nào: nâng tag `vllm/vllm-openai` sang bản mới hơn, hoặc bỏ `--default-chat-template-kwargs` ở server và dựa vào `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` đã có sẵn trong `thesis_sec/llm_config.py`.
+- [ ] Khởi động stack GPU và kiểm tra dòng **`Maximum concurrency for 16384 tokens`** + cổng bind `127.0.0.1`:
   ```bash
   cd ~/testbed
   docker compose -f docker/docker-compose.yml --profile gpu up -d llm
-  docker compose -f docker/docker-compose.yml logs -f llm   # chờ tới khi vLLM báo sẵn sàng
+  docker compose -f docker/docker-compose.yml logs -f llm   # chờ tới khi vLLM báo sẵn sàng; nếu Maximum concurrency < 2 -> thêm --kv-cache-dtype fp8 và giữ cố định cho mọi cấu hình
+  sudo ss -tlnp | grep -E ':(8000|6333|8080|5000|9000|9001)\b'  # bắt buộc chỉ thấy 127.0.0.1
   ```
 - [ ] Chạy **`scripts/smoke_provider.py`** riêng trên `Qwen/Qwen3-8B` (vLLM) để xác nhận 3 assert đều PASS (đặc biệt: không có `<think>` trong `content`, tool calling parse đúng, `nl_assertions` JSON parse đúng):
   ```bash
@@ -163,8 +169,8 @@ Host thesis-gpu
   bash testbed/scripts/aws/sync_results.sh <EC2_IP>
   ```
 
-### 4. Auto-stop chống quên tắt máy (`scripts/aws/idle_shutdown.sh`) — chỉ cài khi bạn duyệt lúc dựng máy
-Script `scripts/aws/idle_shutdown.sh` kiểm tra GPU utilization (`< 5%`) và xem có container `testbed`/`trainer` nào đang chạy không. Nếu rảnh liên tục **`60` phút** sẽ chạy `sudo shutdown -h now` (**với ổ EBS, đây là `Stop`, KHÔNG phải `Terminate`**, toàn bộ dữ liệu trên EBS được giữ nguyên).
+### 4. Auto-stop chống quên tắt máy (`scripts/aws/idle_shutdown.sh`) — cài ngay trong bước smoke 3b
+Script `scripts/aws/idle_shutdown.sh` kiểm tra GPU utilization (`< 5%`) và xem có container `testbed`/`trainer` nào đang chạy không. Nếu rảnh liên tục **`60` phút** sẽ chạy `sudo shutdown -h now` (**với ổ EBS, đây là `Stop`, KHÔNG phải `Terminate`**, toàn bộ dữ liệu trên EBS được giữ nguyên). Kết hợp thêm `sudo shutdown -h +240` ở đầu mỗi phiên làm lưới chặn cứng 4 giờ.
 
 - Kiểm tra thử an toàn (không tắt máy):
   ```bash

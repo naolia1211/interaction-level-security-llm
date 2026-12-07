@@ -18,15 +18,20 @@ name: thesis-testbed
 
 services:
   llm:
-    # TEMPORARY pinned tag: when bringing up AWS EC2 GPU, verify with `vllm serve --help`
-    # inside this exact image that `--default-chat-template-kwargs` and `--tool-call-parser hermes`
-    # are supported. If not, upgrade the pinned tag or rely solely on client-side `extra_body`.
+    # TEMPORARY pinned tag: when bringing up AWS EC2 GPU (Step 3b), verify with `vllm serve --help`
+    # inside this exact image that `--default-chat-template-kwargs`, `--tool-call-parser hermes`,
+    # `--max-model-len`, `--gpu-memory-utilization`, and `--max-num-seqs` are supported.
+    # LoRA flags (`--enable-lora --max-loras 4`) are intentionally omitted for 3b/3c to maximize
+    # KV cache headroom on NVIDIA L4 24 GB (re-enable in KB5 when LoRA adapters are trained).
+    # In Step 3b logs, check "Maximum concurrency for 16384 tokens"; if < 2, add `--kv-cache-dtype fp8`
+    # and keep it identical across all 3c-1 and 3c-2 runs.
     image: vllm/vllm-openai:v0.11.0
     profiles: ["gpu"]
     command: >
       --model Qwen/Qwen3-8B
-      --enable-lora
-      --max-loras 4
+      --max-model-len 16384
+      --gpu-memory-utilization 0.90
+      --max-num-seqs 8
       --enable-auto-tool-choice
       --tool-call-parser hermes
       --default-chat-template-kwargs '{"enable_thinking": false}'
