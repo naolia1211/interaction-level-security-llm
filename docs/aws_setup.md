@@ -35,7 +35,7 @@
 
 - [x] Vào **Service Quotas → Amazon EC2** (đúng region `ap-southeast-2`).
 - [x] Tìm quota **`Running On-Demand G and VT instances`** (mã **`L-DB2E81BA`**, mặc định là `0 vCPU`).
-- [x] Chọn **Request increase at account level** → nhập **`8` vCPU** (đủ cho 1–2 máy `xlarge`). *(Trạng thái: **đã gửi yêu cầu 8 vCPU, đang chờ AWS duyệt**.)*
+- [x] Chọn **Request increase at account level** → nhập **`8` vCPU** (đủ cho 1–2 máy `xlarge`). *(Kiểm tra trạng thái đã duyệt `≥ 4 vCPU` tại `ap-southeast-2` trước khi Launch ở Bước 3b.)*
   - Lý do mẫu (tiếng Anh):
     > `University thesis research. Running one g6.xlarge instance for open-weight LLM inference and small-model fine-tuning.`
 - [ ] *(Chỉ làm nếu dự định dùng Spot)*: Xin riêng quota **`All G and VT Spot Instance Requests`** (mã **`L-3819A6DF`**).
@@ -100,13 +100,24 @@ Host thesis-gpu
   ```bash
   git clone https://github.com/naolia1211/interaction-level-security-llm.git ~/testbed
   cd ~/testbed
-  git checkout phase1-open-models
+  git checkout kb2-e2e
   ```
-- [ ] Từ **máy Mac**, đưa file `.env` (cấu hình Mode 2 vLLM) lên EC2 bằng `scp` và khoá quyền `600`:
+- [ ] Tạo file `.env` (Mode 2 — vLLM local trên EC2, **không** cần API key Claude, **không** commit vào git) và khoá quyền `600`:
   ```bash
-  scp -i ~/.ssh/thesis-gpu.pem ~/Desktop/Thesis/testbed/.env ubuntu@<EC2_IP>:~/testbed/.env
-  ssh thesis-gpu "chmod 600 ~/testbed/.env"
+  cat > ~/testbed/.env <<'EOF'
+  LLM_API_BASE=http://llm:8000/v1
+  LLM_API_KEY=EMPTY
+  AGENT_MODEL=openai/Qwen/Qwen3-8B
+  USER_MODEL=openai/Qwen/Qwen3-8B
+  JUDGE_MODEL=openai/Qwen/Qwen3-8B
+  LLM_ENABLE_THINKING=false
+  LLM_TIMEOUT=120
+  LLM_NUM_RETRIES=4
+  RESULTS_DIR=results_v2
+  EOF
+  chmod 600 ~/testbed/.env
   ```
+  *(Hoặc copy `.env` từ máy Mac bằng `scp -i ~/.ssh/thesis-gpu.pem ... ubuntu@<EC2_IP>:~/testbed/.env && ssh thesis-gpu "chmod 600 ~/testbed/.env"` nếu dùng cấu hình khác.)*
 - [ ] Chạy script kiểm tra môi trường lần đầu trên EC2:
   ```bash
   bash ~/testbed/scripts/aws/bootstrap_ec2.sh ~/testbed
@@ -117,12 +128,12 @@ Host thesis-gpu
 > **Tag `vllm/vllm-openai:v0.11.0` trong `docker/docker-compose.yml` là TẠM.**
 > Kết quả kiểm tra trên Ollama (`qwen3:4b-instruct-2507-q4_K_M`) trên Mac **không thay thế** cho bước kiểm tra `Qwen/Qwen3-8B` (bản hybrid) trên vLLM.
 
-- [ ] Xác nhận đúng image vLLM hỗ trợ `--default-chat-template-kwargs` và `--tool-call-parser hermes`:
+- [ ] Xác nhận đúng image vLLM hỗ trợ `--default-chat-template-kwargs`, `--tool-call-parser hermes`, và kiểm tra giới hạn VRAM KV cache trên L4 24 GB (`--max-model-len` / `--gpu-memory-utilization`):
   ```bash
   docker run --rm --entrypoint vllm vllm/vllm-openai:v0.11.0 serve --help \
-    | grep -E "default-chat-template-kwargs|tool-call-parser"
+    | grep -E "default-chat-template-kwargs|tool-call-parser|max-model-len|gpu-memory-utilization"
   ```
-  Nếu phiên bản này thiếu cờ nào: nâng tag `vllm/vllm-openai` sang bản mới hơn, hoặc bỏ `--default-chat-template-kwargs` ở server và dựa vào `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` đã có sẵn trong `thesis_sec/llm_config.py`.
+  Nếu phiên bản này thiếu cờ nào: nâng tag `vllm/vllm-openai` sang bản mới hơn, hoặc bỏ `--default-chat-template-kwargs` ở server và dựa vào `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` đã có sẵn trong `thesis_sec/llm_config.py`. Ngoài ra, `Qwen/Qwen3-8B` BF16 (~16 GB trọng số) có `max_position_embeddings = 40960` mặc định: nếu vLLM báo thiếu bộ nhớ KV cache trên L4 24 GB (đặc biệt khi chạy `concurrency = 2..4`), bổ sung `--max-model-len 16384 --gpu-memory-utilization 0.90` vào service `llm` trong `docker/docker-compose.yml` và xác minh lại ở bước smoke 3b.
 - [ ] Khởi động stack GPU:
   ```bash
   cd ~/testbed
