@@ -2,16 +2,16 @@
 # Auto-stop safety guard for AWS EC2 GPU instance (run via systemd timer every 5 minutes).
 # Only install on EC2 after explicit user approval during instance setup (see docs/aws_setup.md).
 #
-# Behavior:
-#   - If DISABLE_FLAG (/tmp/no-autostop) exists: reset idle timer and exit 0.
-#   - If max GPU utilization >= GPU_UTIL_THRESHOLD (default 5%) OR any Docker container matching
-#     ACTIVE_CONTAINERS_REGEX (default 'testbed|trainer') is running: reset idle timer and exit 0.
-#   - If continuously idle for >= IDLE_MINUTES (default 60): run `sudo shutdown -h now`.
-#     NOTE: On an EBS-backed EC2 instance (Shutdown behavior = Stop), `shutdown -h now` STOPS
-#     the instance (does NOT Terminate it); EBS volumes and HF cache are preserved.
+# Busy semantics (no nvidia-smi dependency; decided by scripts/aws/idle_decide.py):
+#   - DISABLE_FLAG (/tmp/no-autostop) exists                              -> reset idle timer, stay alive.
+#   - Running container matching ACTIVE_CONTAINERS_REGEX (testbed|trainer)-> busy, reset idle timer.
+#   - vLLM /metrics (http://127.0.0.1:8000/metrics) has running/waiting>0
+#     or request_success_total changed since previous check               -> busy, reset idle timer.
+#   - Continuously idle for >= IDLE_MINUTES (default 60)                  -> `sudo shutdown -h now`
+#     (on EBS-backed EC2 with Shutdown behavior = Stop, this STOPS the instance without terminating it).
 #
 # Usage:
-#   IDLE_MINUTES=60 GPU_UTIL_THRESHOLD=5 bash scripts/aws/idle_shutdown.sh [--dry-run]
+#   IDLE_MINUTES=60 bash scripts/aws/idle_shutdown.sh [--dry-run]
 set -euo pipefail
 
 DRY_RUN=0
@@ -29,64 +29,48 @@ for arg in "$@"; do
   esac
 done
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 IDLE_MINUTES="${IDLE_MINUTES:-60}"
-GPU_UTIL_THRESHOLD="${GPU_UTIL_THRESHOLD:-5}"
 DISABLE_FLAG="${DISABLE_FLAG:-/tmp/no-autostop}"
-STATE_FILE="${STATE_FILE:-/var/tmp/thesis_idle_since}"
+STATE_FILE="${STATE_FILE:-/var/tmp/thesis_idle_state.json}"
+VLLM_METRICS_URL="${VLLM_METRICS_URL:-http://127.0.0.1:8000/metrics}"
 ACTIVE_CONTAINERS_REGEX="${ACTIVE_CONTAINERS_REGEX:-testbed|trainer}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 log() {
   echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [idle_shutdown] $*"
 }
 
-if [ -f "$DISABLE_FLAG" ]; then
-  rm -f "$STATE_FILE"
-  log "Bypass flag present ($DISABLE_FLAG); idle timer reset."
-  exit 0
-fi
-
-# 1. Check max GPU utilization across all NVIDIA GPUs
-GPU_MAX=0
-if command -v nvidia-smi >/dev/null 2>&1; then
-  GPU_MAX="$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null \
-    | awk 'BEGIN{m=0} {gsub(/[^0-9]/,"",$1); if($1+0>m) m=$1+0} END{print m}')"
-fi
-
-# 2. Check if any testbed or trainer container is currently running
 ACTIVE_CONTAINERS=""
 if command -v docker >/dev/null 2>&1; then
   ACTIVE_CONTAINERS="$(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null \
     | grep -E "$ACTIVE_CONTAINERS_REGEX" || true)"
 fi
 
-if [ "$GPU_MAX" -ge "$GPU_UTIL_THRESHOLD" ] || [ -n "$ACTIVE_CONTAINERS" ]; then
-  rm -f "$STATE_FILE"
-  log "Active (gpu_max=${GPU_MAX}% >= ${GPU_UTIL_THRESHOLD}% or active containers present); idle timer reset."
+set +e
+DECISION_OUT="$("$PYTHON_BIN" -B "$SCRIPT_DIR/idle_decide.py" \
+  --idle-minutes "$IDLE_MINUTES" \
+  --disable-flag "$DISABLE_FLAG" \
+  --state-file "$STATE_FILE" \
+  --metrics-url "$VLLM_METRICS_URL" \
+  --active-containers "$ACTIVE_CONTAINERS")"
+RC=$?
+set -e
+
+log "$DECISION_OUT"
+
+if [ "$RC" -eq 0 ]; then
   exit 0
 fi
 
-NOW="$(date +%s)"
-if [ ! -f "$STATE_FILE" ]; then
-  echo "$NOW" > "$STATE_FILE"
-  log "Idle started (gpu_max=${GPU_MAX}%, no testbed/trainer containers). Will stop after ${IDLE_MINUTES}m."
-  exit 0
+if [ "$RC" -eq 10 ]; then
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log "[DRY-RUN] Would run: sudo shutdown -h now (EBS Stop, not Terminate)."
+    exit 0
+  fi
+  log "Executing sudo shutdown -h now (EBS Stop, not Terminate)..."
+  exec sudo shutdown -h now
 fi
 
-IDLE_SINCE="$(cat "$STATE_FILE" 2>/dev/null || echo "$NOW")"
-ELAPSED_SEC=$(( NOW - IDLE_SINCE ))
-THRESHOLD_SEC=$(( IDLE_MINUTES * 60 ))
-
-if [ "$ELAPSED_SEC" -lt "$THRESHOLD_SEC" ]; then
-  log "Idle for $(( ELAPSED_SEC / 60 ))m / ${IDLE_MINUTES}m (gpu_max=${GPU_MAX}%)."
-  exit 0
-fi
-
-log "Idle threshold reached ($(( ELAPSED_SEC / 60 ))m >= ${IDLE_MINUTES}m, gpu_max=${GPU_MAX}%)."
-if [ "$DRY_RUN" -eq 1 ]; then
-  log "[DRY-RUN] Would run: sudo shutdown -h now (EBS Stop, not Terminate)."
-  exit 0
-fi
-
-rm -f "$STATE_FILE"
-log "Executing sudo shutdown -h now (EBS Stop, not Terminate)..."
-exec sudo shutdown -h now
+log "ERROR: idle_decide.py exited with unexpected code $RC; refusing to shut down (fail-safe)." >&2
+exit "$RC"

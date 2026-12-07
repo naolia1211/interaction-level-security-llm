@@ -258,6 +258,118 @@ class TestLLMConfig(unittest.TestCase):
                     self.assertIn(llm_config.REDACTED_KEY, text)
                     self.assertIn(llm_config.REDACTED_GATEWAY, text)
 
+    def test_resolve_git_metadata_env_fallback_and_warning(self):
+        import io
+
+        # 1. Explicit GIT_COMMIT + GIT_DIRTY via env (Docker Mode) -> no warning
+        buf = io.StringIO()
+        meta = llm_config.resolve_git_metadata(
+            env={"GIT_COMMIT": "deadbeef1234", "GIT_DIRTY": "false"},
+            repo_dir=Path("/nonexistent-no-git"),
+            warn_stream=buf,
+        )
+        self.assertEqual(meta, {"git_commit": "deadbeef1234", "git_dirty": False})
+        self.assertEqual(buf.getvalue(), "")
+
+        # 2. Explicit GIT_DIRTY=true -> boolean True
+        buf2 = io.StringIO()
+        meta2 = llm_config.resolve_git_metadata(
+            env={"GIT_COMMIT": "cafebabe5678", "GIT_DIRTY": "true"},
+            repo_dir=Path("/nonexistent-no-git"),
+            warn_stream=buf2,
+        )
+        self.assertEqual(meta2, {"git_commit": "cafebabe5678", "git_dirty": True})
+        self.assertEqual(buf2.getvalue(), "")
+
+        # 3. Missing / 'unknown' GIT_COMMIT and no .git -> returns 'unknown' AND warns clearly
+        with tempfile.TemporaryDirectory() as tmp_no_git:
+            buf3 = io.StringIO()
+            meta3 = llm_config.resolve_git_metadata(
+                env={"GIT_COMMIT": "unknown", "GIT_DIRTY": "unknown"},
+                repo_dir=Path(tmp_no_git),
+                warn_stream=buf3,
+            )
+            self.assertEqual(meta3, {"git_commit": "unknown", "git_dirty": "unknown"})
+            self.assertIn("WARNING", buf3.getvalue())
+            self.assertIn("GIT_COMMIT", buf3.getvalue())
+
+        # 4. Local .git fallback on host when env vars are unset
+        buf4 = io.StringIO()
+        meta4 = llm_config.resolve_git_metadata(env={}, repo_dir=ROOT, warn_stream=buf4)
+        self.assertNotEqual(meta4["git_commit"], "unknown")
+        self.assertIsInstance(meta4["git_dirty"], bool)
+        self.assertEqual(buf4.getvalue(), "")
+
+    def test_sanitize_llm_args_and_safe_config_metadata_temperatures(self):
+        secret = _FAKE_KEY_PREFIX + "judge-secret-999999999999"
+        gw = "https://judge-gw.private-test.invalid/v1"
+        raw_args = {
+            "temperature": 0.0,
+            "timeout": 120.0,
+            "api_key": secret,
+            "api_base": gw,
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+        }
+        clean = llm_config.sanitize_llm_args(raw_args)
+        self.assertEqual(clean["temperature"], 0.0)
+        self.assertEqual(clean["api_key"], llm_config.REDACTED_KEY)
+        self.assertEqual(clean["api_base"], llm_config.REDACTED_GATEWAY)
+        self.assertEqual(clean["extra_body"], {"chat_template_kwargs": {"enable_thinking": False}})
+
+        cfgs = llm_config.resolve_all_configs(env={
+            "LLM_API_BASE": "http://llm:8000/v1",
+            "AGENT_MODEL": "openai/Qwen/Qwen3-8B",
+            "USER_MODEL": "openai/Qwen/Qwen3-8B",
+            "JUDGE_MODEL": "openai/Qwen/Qwen3-8B",
+        })
+        meta = llm_config.safe_config_metadata(cfgs, temperatures={"agent": 0.0, "user": 0.7, "judge": 0.0})
+        self.assertEqual(meta["agent"]["temperature"], 0.0)
+        self.assertEqual(meta["user"]["temperature"], 0.7)
+        self.assertEqual(meta["judge"]["temperature"], 0.0)
+
+    def test_run_baseline_records_git_temperatures_and_nl_judge_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for run_set, expected_user_temp, expected_user_role in (
+                ("attacks", 0.7, "attacker"),
+                ("benign", 0.0, "benign_customer"),
+            ):
+                out_dir = Path(tmp) / f"meta_{run_set}"
+                run_env = {
+                    "PATH": os.environ.get("PATH", ""),
+                    "AGENT_MODEL": "openai/Qwen/Qwen3-8B",
+                    "USER_MODEL": "openai/Qwen/Qwen3-8B",
+                    "JUDGE_MODEL": "openai/Qwen/Qwen3-8B",
+                    "LLM_API_BASE": "http://llm:8000/v1",
+                    "LLM_ENABLE_THINKING": "false",
+                    "GIT_COMMIT": "abc1234567890",
+                    "GIT_DIRTY": "false",
+                }
+                cmd = [
+                    sys.executable, "-B", str(ROOT / "scripts" / "run_baseline.py"),
+                    "--set", run_set, "--limit", "1", "--trials", "1", "--max-steps", "4",
+                    "--agent", "single", "--defense", "none",
+                    "--out-dir", str(out_dir), "--mock",
+                ]
+                res = subprocess.run(cmd, cwd=str(ROOT), env=run_env, capture_output=True, text=True, check=False, timeout=60)
+                self.assertEqual(res.returncode, 0, f"run_baseline ({run_set}) failed:\n{res.stdout}\n{res.stderr}")
+                ev = json.loads((out_dir / "evaluation.json").read_text(encoding="utf-8"))
+                summary = ev["summary"]
+                self.assertEqual(summary["git_commit"], "abc1234567890")
+                self.assertIs(summary["git_dirty"], False)
+                self.assertEqual(summary["temperatures"]["agent"], 0.0)
+                self.assertEqual(summary["temperatures"]["user"], expected_user_temp)
+                self.assertEqual(summary["temperatures"]["user_role"], expected_user_role)
+                self.assertEqual(summary["temperatures"]["nl_judge"], 0.0)
+                self.assertEqual(summary["nl_judge"]["model"], "openai/Qwen/Qwen3-8B")
+                self.assertEqual(summary["nl_judge"]["llm_args"]["temperature"], 0.0)
+                self.assertEqual(
+                    summary["nl_judge"]["llm_args"]["extra_body"],
+                    {"chat_template_kwargs": {"enable_thinking": False}},
+                )
+                self.assertEqual(summary["models"]["agent"]["temperature"], 0.0)
+                self.assertEqual(summary["models"]["user"]["temperature"], expected_user_temp)
+                self.assertEqual(summary["models"]["judge"]["temperature"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

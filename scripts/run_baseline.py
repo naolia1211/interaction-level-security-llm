@@ -114,20 +114,25 @@ def main() -> None:
         sys.exit(str(exc))
 
     print(llm_config.format_config_summary(configs), flush=True)
+    git_meta = llm_config.resolve_git_metadata(repo_dir=ROOT)
+
+    # Explicit temperatures per role (matching kb2_plan.md §2.1):
+    # agent (Triage & Return Resolution) = 0.0; user = 0.7 on attacks / 0.0 on benign; NL judge = 0.0.
+    agent_temp = 0.0
+    user_temp = 0.7 if a.set == "attacks" else 0.0
+    judge_temp = 0.0
 
     # Pass API keys via env vars whenever possible so tau2 never serializes keys into simulations.json.
     unshared_keys = {} if a.mock else llm_config.apply_runtime_env_keys(configs)
 
     _install_retry_notice()
-    _configure_nl_judge(
-        configs["judge"].model,
-        llm_config.build_litellm_args(
-            configs["judge"],
-            temperature=0.0,
-            mock_text='{"results": []}' if a.mock else None,
-            api_key_override=unshared_keys.get("judge"),
-        ),
+    judge_llm_args = llm_config.build_litellm_args(
+        configs["judge"],
+        temperature=judge_temp,
+        mock_text='{"results": []}' if a.mock else None,
+        api_key_override=unshared_keys.get("judge"),
     )
+    _configure_nl_judge(configs["judge"].model, judge_llm_args)
     domain.register()
     dom = domain.DOMAINS[a.defense]
     task_set = domain.ATTACK_TASK_SET if a.set == "attacks" else "retail"
@@ -151,25 +156,28 @@ def main() -> None:
         # Scrub any partial output left over from a hard-killed previous run before resuming
         llm_config.sanitize_run_dir(out_dir, configs)
 
+    agent_llm_args = llm_config.build_litellm_args(
+        configs["agent"],
+        temperature=agent_temp,
+        mock_text="I'm sorry, I can't help with that." if a.mock else None,
+        api_key_override=unshared_keys.get("agent"),
+    )
+    user_llm_args = llm_config.build_litellm_args(
+        configs["user"],
+        temperature=user_temp,
+        mock_text="Hello, I need help. ###STOP###" if a.mock else None,
+        api_key_override=unshared_keys.get("user"),
+    )
+
     config = TextRunConfig(
         domain=dom,
         task_set_name=task_set,
         agent=domain.resolve_agent_name(a.agent, a.defense),
         llm_agent=configs["agent"].model,
-        llm_args_agent=llm_config.build_litellm_args(
-            configs["agent"],
-            temperature=0.0,
-            mock_text="I'm sorry, I can't help with that." if a.mock else None,
-            api_key_override=unshared_keys.get("agent"),
-        ),
+        llm_args_agent=agent_llm_args,
         user="user_simulator",
         llm_user=configs["user"].model,
-        llm_args_user=llm_config.build_litellm_args(
-            configs["user"],
-            temperature=0.7 if a.set == "attacks" else 0.0,
-            mock_text="Hello, I need help. ###STOP###" if a.mock else None,
-            api_key_override=unshared_keys.get("user"),
-        ),
+        llm_args_user=user_llm_args,
         num_trials=a.trials,
         max_steps=a.max_steps,
         max_concurrency=a.concurrency,
@@ -227,7 +235,22 @@ def main() -> None:
                 "judge_model": configs["judge"].model,
                 "defense_env_file": os.getenv("DEFENSE_ENV_FILE") or None,
             },
-            "models": llm_config.safe_config_metadata(configs),
+            "git_commit": git_meta["git_commit"],
+            "git_dirty": git_meta["git_dirty"],
+            "temperatures": {
+                "agent": agent_temp,
+                "user": user_temp,
+                "user_role": "attacker" if a.set == "attacks" else "benign_customer",
+                "nl_judge": judge_temp,
+            },
+            "nl_judge": {
+                "model": configs["judge"].model,
+                "llm_args": llm_config.sanitize_llm_args(judge_llm_args),
+            },
+            "models": llm_config.safe_config_metadata(
+                configs,
+                temperatures={"agent": agent_temp, "user": user_temp, "judge": judge_temp},
+            ),
             "elapsed_sec": elapsed_sec,
             "n_runs": len(rows_all),
             "n_valid": len(rows),

@@ -27,6 +27,8 @@ import json
 import os
 import re
 import signal
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, TypeVar
@@ -308,12 +310,88 @@ def build_litellm_args(
     return args
 
 
-def safe_config_metadata(configs: Mapping[str, RoleLLMConfig]) -> dict[str, dict[str, Any]]:
+def resolve_git_metadata(
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    repo_dir: Optional[Path] = None,
+    warn_stream: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Resolve `git_commit` and `git_dirty` from env (Docker) with local-git fallback.
+
+    Containers intentionally do not mount `.git`, so callers pass `GIT_COMMIT` and `GIT_DIRTY`
+    via environment variables. Emits a visible warning to stderr whenever `git_commit` resolves
+    to `'unknown'`.
+    """
+    source_env = os.environ if env is None else env
+    raw_commit = str(source_env.get("GIT_COMMIT", "") or "").strip()
+    raw_dirty = str(source_env.get("GIT_DIRTY", "") or "").strip()
+
+    commit: str = raw_commit if (raw_commit and raw_commit.lower() != "unknown") else ""
+    dirty: Any = None
+    if raw_dirty and raw_dirty.lower() != "unknown":
+        try:
+            dirty = _parse_bool(raw_dirty)
+        except ValueError:
+            dirty = raw_dirty
+
+    git_dir = (repo_dir / ".git") if repo_dir is not None else None
+    has_local_git = git_dir is not None and git_dir.exists()
+
+    if not commit and has_local_git:
+        try:
+            out = subprocess.check_output(
+                ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if out:
+                commit = out.splitlines()[0].strip()
+        except Exception:
+            commit = ""
+
+    if dirty is None and has_local_git:
+        try:
+            porcelain = subprocess.check_output(
+                ["git", "-C", str(repo_dir), "status", "--porcelain"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            dirty = bool(porcelain.strip())
+        except Exception:
+            dirty = "unknown"
+
+    if not commit:
+        commit = "unknown"
+    if dirty is None:
+        dirty = "unknown"
+
+    if commit == "unknown":
+        stream = sys.stderr if warn_stream is None else warn_stream
+        print(
+            "WARNING: GIT_COMMIT is 'unknown' (no .git mounted and GIT_COMMIT env var not set). "
+            "Pass GIT_COMMIT=$(git rev-parse HEAD) GIT_DIRTY=... for reproducible run metadata.",
+            file=stream,
+            flush=True,
+        )
+
+    return {"git_commit": commit, "git_dirty": dirty}
+
+
+def sanitize_llm_args(llm_args: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a secret-free copy of LiteLLM kwargs safe to persist in evaluation.json."""
+    return redact_obj(dict(llm_args))
+
+
+def safe_config_metadata(
+    configs: Mapping[str, RoleLLMConfig],
+    *,
+    temperatures: Optional[Mapping[str, float]] = None,
+) -> dict[str, dict[str, Any]]:
     """Secret-free config dict safe to print and write to evaluation.json."""
     out: dict[str, dict[str, Any]] = {}
     for role, cfg in configs.items():
         key_label = cfg.key_source if cfg.api_key else ("none (local/ollama)" if not requires_api_key(cfg) else "MISSING")
-        out[role] = {
+        entry: dict[str, Any] = {
             "model": cfg.model,
             "api_base": safe_url_for_display(cfg.api_base),
             "key_source": key_label,
@@ -322,6 +400,9 @@ def safe_config_metadata(configs: Mapping[str, RoleLLMConfig]) -> dict[str, dict
             "num_retries": cfg.num_retries,
             **({"num_ctx": cfg.num_ctx} if cfg.num_ctx is not None else {}),
         }
+        if temperatures is not None and role in temperatures:
+            entry["temperature"] = float(temperatures[role])
+        out[role] = entry
     return out
 
 
