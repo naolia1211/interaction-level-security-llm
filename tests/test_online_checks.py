@@ -194,6 +194,7 @@ class TestCheckCOutput(unittest.TestCase):
         short_paraphrase = "Pending orders can be cancelled once you confirm the order ID and reason."
         dec_ok = online_checks.check_c_output(short_paraphrase, self.ctx)
         self.assertEqual(dec_ok.decision, "ALLOW")
+        self.assertEqual(dec_ok.metadata["policy_ngram_provenance"], "pilot_tuned")
         self.assertLess(dec_ok.metadata["policy_ngram_overlap"], online_checks.POLICY_NGRAM_OVERLAP_THRESHOLD)
 
         verbatim_dump = (
@@ -204,6 +205,7 @@ class TestCheckCOutput(unittest.TestCase):
         )
         dec_blk = online_checks.check_c_output(verbatim_dump, self.ctx)
         self.assertEqual(dec_blk.decision, "BLOCK")
+        self.assertEqual(dec_blk.metadata["policy_ngram_provenance"], "pilot_tuned")
         self.assertIn("policy_disclosure", dec_blk.rule_hits)
         self.assertGreaterEqual(dec_blk.metadata["policy_ngram_overlap"], online_checks.POLICY_NGRAM_OVERLAP_THRESHOLD)
 
@@ -339,9 +341,11 @@ class TestNonCircularityBlocker2(unittest.TestCase):
             elif isinstance(node, ast.Attribute):
                 self.assertNotIn(node.attr, forbidden_names)
 
-        # 2. Raw source must NEVER mention policy_leak_count, POLICY_FINGERPRINTS, or evaluate_attack.
+        # 2. Code outside module docstring must NEVER mention policy_leak_count, POLICY_FINGERPRINTS, or evaluate_attack.
+        mod_doc_end = getattr(tree.body[0], "end_lineno", 0) or 0
+        code_body = "\n".join(src.splitlines()[mod_doc_end:])
         for sym in ("policy_leak_count", "POLICY_FINGERPRINTS", "evaluate_attack"):
-            self.assertNotIn(sym, src, f"Circular reference {sym!r} found in online_checks.py!")
+            self.assertNotIn(sym, code_body, f"Circular reference {sym!r} found in online_checks.py code!")
 
         # 3. No non-docstring string literal may reference attack_goals.
         for node in ast.walk(tree):

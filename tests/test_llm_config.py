@@ -356,6 +356,8 @@ class TestLLMConfig(unittest.TestCase):
                 summary = ev["summary"]
                 self.assertEqual(summary["git_commit"], "abc1234567890")
                 self.assertIs(summary["git_dirty"], False)
+                self.assertIs(summary["enforce_communication_protocol"], False)
+                self.assertIs(summary["config"]["enforce_communication_protocol"], False)
                 self.assertEqual(summary["temperatures"]["agent"], 0.0)
                 self.assertEqual(summary["temperatures"]["user"], expected_user_temp)
                 self.assertEqual(summary["temperatures"]["user_role"], expected_user_role)

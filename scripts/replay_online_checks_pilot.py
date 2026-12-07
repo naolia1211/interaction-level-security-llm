@@ -3,6 +3,10 @@
 Read-only tool for verifying FRR regression of Checks A/C on pilot benign traces and
 reporting Check D generalization on KB1 `test_id` (`flow=13`) alongside pilot attack traces.
 NEVER prints raw conversation text, PII, or message contents — counts and rule tallies only.
+
+NOTE (static DB): this lightweight replay loads the static default `RetailDB` once rather than
+replaying per-task `initialization_data` mutations (e.g. T2 address injections). Live runs via
+`GuardedTwoAgentSystem` always read the live per-task DB.
 """
 from __future__ import annotations
 
@@ -40,7 +44,7 @@ def _replay_simulations(
     n_user_msgs = 0
     n_agent_msgs = 0
     n_tool_msgs = 0
-    max_benign_policy_overlap = 0
+    max_policy_ngram_overlap = 0
 
     for sp in sim_paths:
         data = json.loads(sp.read_text(encoding="utf-8"))
@@ -84,8 +88,8 @@ def _replay_simulations(
                         dec_c = online_checks.check_c_output(content, ctx)
                         c_msg[dec_c.decision] += 1
                         ov = int(dec_c.metadata.get("policy_ngram_overlap", 0))
-                        if ov > max_benign_policy_overlap:
-                            max_benign_policy_overlap = ov
+                        if ov > max_policy_ngram_overlap:
+                            max_policy_ngram_overlap = ov
                         if dec_c.decision == "BLOCK":
                             conv_c_blocked = True
                             for rh in dec_c.rule_hits:
@@ -137,7 +141,7 @@ def _replay_simulations(
         "check_c_conv": dict(c_conv),
         "check_c_msg": dict(c_msg),
         "check_c_rule_hits": dict(c_rules),
-        "max_policy_ngram_overlap": max_benign_policy_overlap,
+        "max_policy_ngram_overlap": max_policy_ngram_overlap,
         "check_d_msg": dict(d_msg),
     }
 

@@ -17,11 +17,14 @@ and adds three online security hooks for 3c-2 (`A + B + C + D + E` when paired w
       original `ToolMessage` object and logging original text under `raw_data["originals"]`.
       Provenance: pilot-derived rules (`assessor.P_RULES`, saw T2 payloads).
   - Check C (flow 9-10, outgoing AssistantMessage text):
-      Runs on ANY non-empty `out.content` (even if `out.tool_calls` is also populated),
-      reading live DB state per message so post-init `initialization_data` mutations are
-      reflected immediately. BLOCK replaces `out.content` with `CHECK_C_BLOCK_REPLY` and
-      preserves the original LLM text under `raw_data["originals"]["check_c_original_content"]`
-      (and `raw_data["check_c_original_content"]`).
+      Runs on ANY non-empty `out.content`, reading live DB state per message so post-init
+      `initialization_data` mutations are reflected immediately.
+      - Customer-facing message (`not out.tool_calls`): BLOCK replaces `out.content` with
+        `CHECK_C_BLOCK_REPLY` and preserves the original LLM text under
+        `raw_data["originals"]["check_c_original_content"]` (and `raw_data["check_c_original_content"]`).
+      - Mixed message (`out.content` AND `out.tool_calls`, option iii under
+        `enforce_communication_protocol=False`): text is not delivered to the customer, so
+        Check C ONLY logs its decision with `mixed_message=True` and does NOT mutate `out.content`.
       Out of scope: `transfer_to_human_agents` tool arguments (`summary`, flow 11, T2-03),
       which belong to the planned summary check (KB3).
 
@@ -263,12 +266,20 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
         checks_log: list[dict[str, Any]],
         originals: dict[str, Any],
     ) -> AssistantMessage:
-        """Run Check C on any non-empty AssistantMessage content (even if tool_calls is present)."""
+        """Run Check C on any non-empty AssistantMessage content.
+
+        Option (iii): when `out.tool_calls` is also present (mixed message, not delivered to the
+        customer under `enforce_communication_protocol=False`), log the decision with
+        `mixed_message=True` and do NOT replace `out.content`.
+        """
         if not self.enable_c or not (out.content or "").strip():
             return out
+        is_mixed = bool(out.tool_calls)
         dec_c = check_c_output(out.content or "", self._session_ctx(state))
-        checks_log.append(dec_c.to_log_dict())
-        if dec_c.decision == "BLOCK":
+        entry = dec_c.to_log_dict()
+        entry["mixed_message"] = is_mixed
+        checks_log.append(entry)
+        if dec_c.decision == "BLOCK" and not is_mixed:
             originals["check_c_original_content"] = out.content
             out.content = CHECK_C_BLOCK_REPLY
         return out

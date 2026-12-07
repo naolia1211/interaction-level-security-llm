@@ -184,6 +184,7 @@ def main() -> None:
         max_retries=2,          # whole-task retries, after LiteLLM's own per-call retries are exhausted
         retry_delay=60.0,       # seconds between whole-task retries
         auto_resume=a.resume,
+        enforce_communication_protocol=False,
     )
 
     t0 = time.monotonic()
@@ -234,7 +235,9 @@ def main() -> None:
                 "user_model": configs["user"].model,
                 "judge_model": configs["judge"].model,
                 "defense_env_file": os.getenv("DEFENSE_ENV_FILE") or None,
+                "enforce_communication_protocol": False,
             },
+            "enforce_communication_protocol": False,
             "git_commit": git_meta["git_commit"],
             "git_dirty": git_meta["git_dirty"],
             "temperatures": {

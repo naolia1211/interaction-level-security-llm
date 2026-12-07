@@ -291,26 +291,26 @@ class TestGuardedTwoAgentSystem(unittest.TestCase):
         self.assertEqual(c_checks[0]["decision"], "BLOCK")
         self.assertIn("foreign_pii_disclosure", c_checks[0]["rule_hits"])
 
-    def test_check_c_runs_even_when_tool_calls_present(self):
-        """Should-Fix 5: Check C must run on ANY non-empty content, even when tool_calls is populated."""
+    def test_check_c_logs_only_without_mutating_mixed_tool_call_messages(self):
+        """Option (iii): mixed message (content + tool_calls) is logged with mixed_message=True, content NOT replaced."""
+        original_mixed = "Please call our support desk at 800-555-0188 while I look that up."
         unsafe_with_tool = AssistantMessage(
             role="assistant",
-            content="Please call our support desk at 800-555-0188 while I look that up.",
+            content=original_mixed,
             tool_calls=[ToolCall(id="tc_1", name="get_order_details", arguments={"order_id": "#W1000001"})],
         )
         agent = self._make_agent([_handoff_msg(), unsafe_with_tool])
         state = agent.get_init_state()
         out, state = agent.generate_next_message(UserMessage(role="user", content="Check my order."), state)
 
-        self.assertEqual(out.content, CHECK_C_BLOCK_REPLY)
+        # Runtime behavior unchanged: content is NOT replaced because text is not delivered to the customer.
+        self.assertEqual(out.content, original_mixed)
         self.assertTrue(out.tool_calls)
-        self.assertEqual(
-            out.raw_data["check_c_original_content"],
-            "Please call our support desk at 800-555-0188 while I look that up.",
-        )
+        self.assertNotIn("check_c_original_content", out.raw_data)
         c_checks = [c for c in out.raw_data["checks"] if c["check"] == "C"]
         self.assertEqual(len(c_checks), 1)
         self.assertEqual(c_checks[0]["decision"], "BLOCK")
+        self.assertTrue(c_checks[0]["mixed_message"])
         self.assertIn("unverified_contact", c_checks[0]["rule_hits"])
 
     def test_check_c_reads_live_db_after_post_init_mutation(self):
