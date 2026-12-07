@@ -18,13 +18,13 @@ name: thesis-testbed
 
 services:
   llm:
-    # TEMPORARY pinned tag: when bringing up AWS EC2 GPU (Step 3b), verify with `vllm serve --help`
-    # inside this exact image that `--default-chat-template-kwargs`, `--tool-call-parser hermes`,
-    # `--max-model-len`, `--gpu-memory-utilization`, and `--max-num-seqs` are supported.
-    # LoRA flags (`--enable-lora --max-loras 4`) are intentionally omitted for 3b/3c to maximize
-    # KV cache headroom on NVIDIA L4 24 GB (re-enable in KB5 when LoRA adapters are trained).
-    # In Step 3b logs, check "Maximum concurrency for 16384 tokens"; if < 2, add `--kv-cache-dtype fp8`
-    # and keep it identical across all 3c-1 and 3c-2 runs.
+    # Verified in Step 3b on AWS g5.2xlarge (NVIDIA A10G 24 GB, Qwen/Qwen3-8B BF16):
+    # - `--default-chat-template-kwargs` is NOT supported by vllm/vllm-openai:v0.11.0 (crashes on
+    #   startup) and has been removed; thinking is disabled client-side via
+    #   `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` in thesis_sec/llm_config.py.
+    # - KV cache = 31,520 tokens (~1.92x at 16,384 context); smoke prompts peaked at 5k-10k (0 > 10k),
+    #   so `--max-model-len 16384` is kept unchanged. Do NOT add unverified flags on v0.11.0.
+    # - LoRA flags (`--enable-lora --max-loras 4`) stay omitted for 3b/3c (re-enable in KB5).
     image: vllm/vllm-openai:v0.11.0
     profiles: ["gpu"]
     command: >
@@ -34,7 +34,6 @@ services:
       --max-num-seqs 8
       --enable-auto-tool-choice
       --tool-call-parser hermes
-      --default-chat-template-kwargs '{"enable_thinking": false}'
       --seed 0
     ports:
       - "127.0.0.1:8000:8000"
@@ -76,6 +75,8 @@ services:
       - DEFENSE_ENV_FILE=${DEFENSE_ENV_FILE:-}
       - AGENT_TYPE=${AGENT_TYPE:-single}
       - DEFENSE=${DEFENSE:-none}
+      - GIT_COMMIT=${GIT_COMMIT:-unknown}
+      - GIT_DIRTY=${GIT_DIRTY:-unknown}
     volumes:
       - ../results:/app/results:ro
       - ../results_v2:/app/results_v2

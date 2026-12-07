@@ -6,14 +6,15 @@
 
 ---
 
-## A.1 Chọn cấu hình máy
+## A.1 Chọn cấu hình máy (`ap-southeast-2` Sydney)
 
 | Instance | GPU | Giá on-demand Sydney `ap-southeast-2` *(tham khảo, kiểm tra lại trước khi thuê)* | Phù hợp cho |
 |---|---|---|---|
-| `g6.xlarge` | 1 × NVIDIA L4 (24 GB VRAM) | ~$1.05 / giờ | 1 model `Qwen/Qwen3-8B` (vLLM), hoặc 2 model lượng tử hoá 4-bit; huấn luyện `mDeBERTa-v3-base` |
-| `g6e.xlarge` | 1 × NVIDIA L40S (48 GB VRAM) | *(kiểm tra khả dụng tại `ap-southeast-2` — `g6e` chưa chắc có ở Sydney)* | Chạy đồng thời `Qwen/Qwen3-8B` + `Qwen3Guard-Gen-4B` + `trainer` (nếu có sẵn) |
+| `g6.xlarge` | 1 × NVIDIA L4 (24 GB VRAM, 4 vCPU) | ~$1.05 / giờ | 1 model `Qwen/Qwen3-8B` (vLLM BF16), hoặc huấn luyện `mDeBERTa-v3-base` |
+| `g5.xlarge` | 1 × NVIDIA A10G (24 GB VRAM, 4 vCPU) | ~$1.21–$1.26 / giờ | `Qwen/Qwen3-8B` BF16 tốc độ decode gấp ~1.7–2× L4 (`600 GB/s` vs `300 GB/s`) |
+| `g5.2xlarge` | 1 × NVIDIA A10G (24 GB VRAM, 8 vCPU, 32 GiB RAM) | ~$1.50–$1.55 / giờ | **Đã xác minh ở Smoke 3b (`ap-southeast-2a`)**: chạy song song `vLLM` + `testbed` `--concurrency 4` mượt |
+| `g6e.xlarge` | 1 × NVIDIA L40S (48 GB VRAM) | *(kiểm tra khả dụng tại `ap-southeast-2`)* | Chạy đồng thời `Qwen/Qwen3-8B` + `Qwen3Guard-Gen-4B` + `trainer` (nếu có sẵn) |
 
-- Ước tính ~150 giờ GPU cho KB2–KB7: ~$158 (`g6.xlarge` tại `ap-southeast-2`).
 - **Lưu ý giới hạn chi tiêu cứng:** Tài khoản đã đặt giới hạn chi tiêu cứng **$50 USD / tháng** (chạm trần dự án sẽ tự tạm dừng; vẫn giữ AWS Budgets gửi cảnh báo email `50% / 80% / 100%`, không cần cài thêm CloudWatch alarm hay Budget Action).
 - **Spot instance** rẻ hơn nhưng có thể bị thu hồi bất ngờ — chỉ dùng cho job đã có checkpoint (`--resume` / lưu checkpoint định kỳ).
 
@@ -21,182 +22,158 @@
 
 ## A.2 Tạo tài khoản & bảo mật (làm một lần)
 
-- [ ] Đăng ký tài khoản tại `https://aws.amazon.com` (email, thẻ thanh toán quốc tế, xác minh SĐT), chọn gói hỗ trợ **Basic (miễn phí)**.
-- [ ] Đăng nhập tài khoản **root** → **bật MFA** bằng ứng dụng Authenticator. **Không tạo access key cho root.**
-- [ ] Tạo tài khoản dùng hằng ngày qua **IAM Identity Center** (khuyến nghị) hoặc **IAM User** với quyền `AdministratorAccess`, **bật MFA**. Từ bước này trở đi **không dùng root**.
-- [ ] Vào **Billing and Cost Management → Budgets**: tạo Monthly Cost Budget và bật cảnh báo email ở **50%**, **80%**, **100%**. *(Tài khoản đã có giới hạn chi tiêu cứng **$50 USD / tháng** — chạm trần dự án sẽ tự tạm dừng.)*
-- [ ] Bật **Cost Anomaly Detection** (nếu khả dụng trên tài khoản).
-- [ ] Cố định region **`ap-southeast-2` (Sydney)** cho mọi thao tác bên dưới.
-  > **Trạng thái tài khoản AWS thực tế:** Tài khoản đã nâng từ Free Plan lên **Paid plan**, **KHÔNG** bật `"advanced features"` / AWS Organizations (giữ cấu hình đơn giản, hoạt động cố định tại region **`ap-southeast-2` Sydney**). Do đó mọi bước xin quota, tạo Key Pair, Security Group và Launch Instance đều thực hiện tại **`ap-southeast-2`**.
+- [ ] Đăng ký tài khoản tại `https://aws.amazon.com`, bật MFA cho root và tài khoản IAM hằng ngày (không dùng root hằng ngày).
+- [ ] Vào **Billing and Cost Management → Budgets**: bật cảnh báo email ở **50%**, **80%**, **100%** (đi cùng giới hạn chi tiêu cứng **$50 USD / tháng**).
+- [ ] Cố định region **`ap-southeast-2` (Sydney)** (trạng thái thực tế: Paid plan, không bật AWS Organizations, AZ thực tế của máy GPU hiện tại là **`ap-southeast-2a`**).
 
 ---
 
-## A.3 Xin quota GPU (làm sớm — cần chờ AWS duyệt)
+## A.3 Xin quota GPU (làm sớm)
 
-- [x] Vào **Service Quotas → Amazon EC2** (đúng region `ap-southeast-2`).
-- [x] Tìm quota **`Running On-Demand G and VT instances`** (mã **`L-DB2E81BA`**, mặc định là `0 vCPU`).
-- [x] Chọn **Request increase at account level** → nhập **`8` vCPU** (đủ cho 1–2 máy `xlarge`). *(Kiểm tra trạng thái đã duyệt `≥ 4 vCPU` tại `ap-southeast-2` trước khi Launch ở Bước 3b.)*
-  - Lý do mẫu (tiếng Anh):
-    > `University thesis research. Running one g6.xlarge instance for open-weight LLM inference and small-model fine-tuning.`
-- [ ] *(Chỉ làm nếu dự định dùng Spot)*: Xin riêng quota **`All G and VT Spot Instance Requests`** (mã **`L-3819A6DF`**).
-- [ ] Chờ email duyệt từ AWS. Trong thời gian chờ, tiếp tục dev trên Mac bằng Ollama (Chế độ 3) và xây dataset KB1.
+- [x] Service Quotas → Amazon EC2 (`ap-southeast-2`) → **`Running On-Demand G and VT instances`** (`L-DB2E81BA`) ≥ `8 vCPU` (đủ cho `g5.2xlarge` / `g6.xlarge`).
 
 ---
 
-## A.4 Chuẩn bị Key Pair, Security Group & `~/.ssh/config`
+## A.4 Phương thức truy cập: EC2 Instance Connect (không dùng SSH cổng 22 từ mạng công ty)
 
-### 1. Key Pair & Security Group trên AWS Console (`ap-southeast-2`)
-- [ ] **EC2 → Key Pairs → Create key pair:** tên `thesis-gpu`, loại **ED25519**, định dạng **`.pem`**.
-- [ ] Trên Mac, lưu file tại `~/.ssh/thesis-gpu.pem` và khoá quyền đọc:
-  ```bash
-  chmod 400 ~/.ssh/thesis-gpu.pem
-  ```
-- [ ] **EC2 → Security Groups → Create security group:**
-  - Tên: `thesis-gpu-ssh`
-  - **Inbound rules:** chỉ mở duy nhất **SSH (TCP port 22)**, nguồn **`My IP`**.
-  - **TUYỆT ĐỐI KHÔNG mở cổng `8000` (vLLM), `6333` (Qdrant), `5000` (MLflow), `8080` (assessor-api), `9000/9001` (MinIO) ra internet.** Mọi truy cập dịch vụ từ Mac đi qua SSH tunnel.
+- **Cách vận hành thực tế:** Mạng công ty chặn cổng `22` nên **KHÔNG dùng SSH/tunnel từ Mac** và **KHÔNG dùng `sync_results.sh` về Mac**.
+- **Truy cập máy:** Dùng **EC2 Instance Connect** (terminal trực tiếp trên trình duyệt trong AWS Console: **EC2 → Instances → chọn `thesis-gpu` → Connect → EC2 Instance Connect**).
+- **Chạy hoàn toàn trên EC2:** Cả `llm` (vLLM) lẫn container `testbed` chạy trực tiếp trên EC2; kết quả lưu thẳng trên ổ EBS **`~/testbed/results_v2/`** và xem tóm tắt ngay trên terminal EC2.
+- **Security Group (`thesis-gpu-ssh`):** Tuyệt đối không mở cổng `8000` (vLLM), `6333` (Qdrant), `5000` (MLflow), `8080` (assessor-api), `9000/9001` (MinIO) ra internet. Mọi dịch vụ chỉ bind trên `127.0.0.1` của EC2.
+- *(Tuỳ chọn chỉ khi đổi sang mạng không chặn cổng 22: vẫn còn sẵn `scripts/aws/tunnel.sh` và `scripts/aws/sync_results.sh` để mở tunnel hoặc đồng bộ `results_v2/` về Mac.)*
 
-### 2. Cấu hình `~/.ssh/config` trên Mac (tiện cho SSH / VS Code / Antigravity Remote-SSH)
-Thêm khối sau vào `~/.ssh/config` trên máy Mac *(không commit vào repo)*:
+---
 
-```sshconfig
-Host thesis-gpu
-    HostName <PUBLIC_IPV4_SAU_MOI_LAN_START>
-    User ubuntu
-    IdentityFile ~/.ssh/thesis-gpu.pem
-    IdentitiesOnly yes
-    ServerAliveInterval 60
-    ServerAliveCountMax 3
+## A.5 Bật máy & Xử lý thiếu capacity khi Start (Stop — KHÔNG Terminate)
+
+### 1. Cấu hình Launch lần đầu (`ap-southeast-2a`)
+- **AMI:** Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04/24.04).
+- **Storage (EBS):** **`150 GiB` `gp3`**, **Encrypted = Yes**.
+- **Network:** Auto-assign public IP = Enable; **KHÔNG tạo/gắn Elastic IP**.
+- **Hardening bắt buộc:**
+  - **IAM instance profile:** **None**
+  - **Shutdown behavior:** **`Stop`** (để `shutdown -h now` chỉ Stop, giữ nguyên EBS)
+  - **Termination protection:** **Enable** (chống xoá nhầm máy và ổ EBS)
+  - **Metadata version (IMDS):** **V2 only (token required)**
+
+### 2. Quy trình Stop & đổi instance type khi Start gặp `InsufficientInstanceCapacity`
+- **Luôn dùng `Stop instance` (TUYỆT ĐỐI KHÔNG `Terminate`):** khi ở trạng thái **`Stopped`**, không tốn tiền GPU/vCPU, chỉ tốn tiền ổ EBS `150 GiB` (~`$14.40/tháng`), toàn bộ cache Hugging Face (`~/testbed/models/`), Docker image và `~/testbed/results_v2/` được giữ nguyên.
+- **Nếu bấm `Start instance` mà AWS báo `InsufficientInstanceCapacity`:**
+  1. Giữ nguyên máy ở trạng thái **`Stopped`** (không tạo máy mới để khỏi mất ổ EBS).
+  2. Trên AWS Console: chọn instance → **Actions → Instance settings → Change instance type** → đổi sang loại GPU 24 GB khác đang còn capacity trong cùng AZ **`ap-southeast-2a`** (ví dụ luân chuyển giữa **`g5.2xlarge`**, **`g5.xlarge`**, và **`g6.xlarge`**).
+  3. Nhấn **Start instance** lại — ổ EBS và mọi dữ liệu ở `ap-southeast-2a` được giữ nguyên 100%.
+
+---
+
+## A.6 Quy trình vận hành trên EC2 Instance Connect
+
+### 1. Đầu mỗi phiên (bắt buộc)
+Mở terminal EC2 Instance Connect và đặt ngay lưới an toàn 4 giờ (huỷ bằng `sudo shutdown -c` nếu cần gia hạn):
+```bash
+sudo shutdown -h +240
 ```
 
-> **Lưu ý cập nhật IP sau mỗi lần Stop → Start:** Public IPv4 của EC2 sẽ thay đổi mỗi khi bạn Start lại máy (trừ khi gắn Elastic IP — không cần thiết vì tốn phí khi Stop). Sau khi nhấn **Start** trên Console, copy **Public IPv4 address** mới và cập nhật dòng `HostName` trong `~/.ssh/config` (hoặc truyền thẳng IP làm tham số `$1` cho `scripts/aws/tunnel.sh` và `scripts/aws/sync_results.sh`).
+### 2. Đồng bộ code mới trên EC2 (BẮT BUỘC bỏ diff local trước `git pull`)
+Nếu trên EC2 còn bản sửa tay tạm của `docker/docker-compose.yml` từ buổi smoke 3b, phải hoàn nguyên trước khi `git pull`:
+```bash
+cd ~/testbed
+git checkout -- docker/docker-compose.yml
+git status -sb
+git pull --ff-only origin kb2-e2e
+```
 
----
+*(Lần đầu dựng máy mới hoàn toàn: `git clone https://github.com/naolia1211/interaction-level-security-llm.git ~/testbed && cd ~/testbed && git checkout kb2-e2e`.)*
 
-## A.5 Bật máy lần đầu (Launch Instance trên AWS Console)
+### 3. Tạo `.env` Mode 2 vLLM (chỉ làm một lần trên EBS; không commit)
+```bash
+cat > ~/testbed/.env <<'EOF'
+LLM_API_BASE=http://llm:8000/v1
+LLM_API_KEY=EMPTY
+AGENT_MODEL=openai/Qwen/Qwen3-8B
+USER_MODEL=openai/Qwen/Qwen3-8B
+JUDGE_MODEL=openai/Qwen/Qwen3-8B
+LLM_ENABLE_THINKING=false
+LLM_TIMEOUT=120
+LLM_NUM_RETRIES=4
+RESULTS_DIR=results_v2
+EOF
+chmod 600 ~/testbed/.env
+```
+Kiểm tra môi trường lần đầu (bước kiểm cờ vLLM đã sửa dùng `--gpus all` và `--help=all`):
+```bash
+bash ~/testbed/scripts/aws/bootstrap_ec2.sh ~/testbed
+```
 
-- [ ] **EC2 → Instances → Launch instances** (`ap-southeast-2`):
-  - **Name:** `thesis-gpu` (thêm tag `Project = thesis`).
-  - **AMI:** Tìm `"Deep Learning"` trong AMI Catalog → chọn **Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04/24.04)** (có sẵn NVIDIA driver, CUDA và Docker).
-  - **Instance type:** `g6.xlarge` (L4 24 GB — ưu tiên tại Sydney; kiểm tra thêm `g6e.xlarge` nếu có sẵn tại `ap-southeast-2`).
-  - **Key pair:** `thesis-gpu`.
-  - **Network / Security group:** chọn `thesis-gpu-ssh` (Auto-assign public IP = Enable; **KHÔNG tạo/gắn Elastic IP**).
-  - **Storage (EBS):** **`150 GiB` `gp3`**, bật **Encrypted = Yes** (AWS managed KMS key mặc định; đủ chứa image vLLM, cache Hugging Face `Qwen/Qwen3-8B` + `Qwen3Guard-Gen-4B`, và `results_v2/`).
-  - **Advanced details (hardening bắt buộc):**
-    - **IAM instance profile:** **None** (không gắn IAM role).
-    - **Shutdown behavior:** **`Stop`** (đảm bảo `shutdown -h now` chỉ Stop chứ không Terminate).
-    - **Termination protection:** **Enable** (chống xoá nhầm máy và ổ EBS).
-    - **Metadata version (IMDS):** **V2 only (token required)**.
-- [ ] Nếu AWS báo `InsufficientInstanceCapacity`: chọn **Availability Zone** khác trong `ap-southeast-2` hoặc thử lại sau.
+### 4. Kết quả đo thực tế Smoke 3b & Cấu hình vLLM (`Qwen/Qwen3-8B`, BF16)
+Từ buổi smoke 3b thực tế trên **`g5.2xlarge` (A10G 24 GB, `ap-southeast-2a`, `vllm/vllm-openai:v0.11.0`, `Qwen/Qwen3-8B` BF16)**:
+- **Cờ `--default-chat-template-kwargs` KHÔNG được `vllm/vllm-openai:v0.11.0` hỗ trợ** (làm container chết ngay khi khởi động) → đã xoá khỏi `docker/docker-compose.yml`. Chế độ thinking được tắt phía client qua `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` trong `thesis_sec/llm_config.py`.
+- **KV cache & phân bố prompt token (37 request trong smoke):**
+  - Tổng KV cache khả dụng: **`31.520` token** (~**`1,92x`** ở ngữ cảnh `16.384`).
+  - Trung bình prompt: **`~4.550` token**; `15` request `< 2k` (user simulator), `22` request trong `5k–10k` (agent), **`0` request vượt `10k`**.
+  - **Quyết định:** **GIỮ nguyên `--max-model-len 16384`** (không hạ context, không thêm cờ chưa kiểm chứng trên `v0.11.0`, không dùng `--kv-cache-dtype fp8` trên A10G).
 
----
+Khởi động vLLM và xác minh cổng bind (`127.0.0.1:8000`):
+```bash
+cd ~/testbed
+docker compose -f docker/docker-compose.yml --profile gpu up -d llm
+docker compose -f docker/docker-compose.yml logs -f llm   # đợi "Application startup complete." rồi Ctrl+C
+sudo ss -tlnp | grep -E ':(8000|6333|8080|5000|9000|9001)\b'  # chỉ được phép thấy 127.0.0.1
+```
 
-## A.6 Quy trình sử dụng hằng ngày
+### 5. Lệnh chạy thực nghiệm trên EC2 (truyền `GIT_COMMIT` / `GIT_DIRTY` & `--concurrency 4` cho 3c-1)
+Container `testbed` cố ý **không mount `.git`**, nên bắt buộc truyền `GIT_COMMIT` và `GIT_DIRTY` từ host EC2 vào `docker compose` để ghi đầy đủ vào `evaluation.json` (nếu thiếu, code sẽ in cảnh báo rõ ra `stderr` và ghi `"unknown"`):
 
-### 1. Bật máy & kiểm tra lần đầu
-- [ ] Trên AWS Console: **EC2 → Instances → chọn `thesis-gpu` → Instance state → Start instance**.
-- [ ] Lấy Public IPv4 mới, cập nhật `HostName` trong `~/.ssh/config` trên Mac.
-- [ ] Kết nối SSH và đặt ngay lưới an toàn 4 giờ ở đầu mỗi phiên (huỷ bằng `sudo shutdown -c` nếu cần gia hạn):
-  ```bash
-  ssh thesis-gpu
-  sudo shutdown -h +240
-  ```
-- [ ] Clone repo (repo **public** nên clone trực tiếp bằng HTTPS; không cần deploy key):
-  ```bash
-  git clone https://github.com/naolia1211/interaction-level-security-llm.git ~/testbed
-  cd ~/testbed
-  git checkout kb2-e2e
-  ```
-- [ ] Tạo file `.env` (Mode 2 — vLLM local trên EC2, **không** cần API key Claude, **không** commit vào git) và khoá quyền `600`:
-  ```bash
-  cat > ~/testbed/.env <<'EOF'
-  LLM_API_BASE=http://llm:8000/v1
-  LLM_API_KEY=EMPTY
-  AGENT_MODEL=openai/Qwen/Qwen3-8B
-  USER_MODEL=openai/Qwen/Qwen3-8B
-  JUDGE_MODEL=openai/Qwen/Qwen3-8B
-  LLM_ENABLE_THINKING=false
-  LLM_TIMEOUT=120
-  LLM_NUM_RETRIES=4
-  RESULTS_DIR=results_v2
-  EOF
-  chmod 600 ~/testbed/.env
-  ```
-  *(Hoặc copy `.env` từ máy Mac bằng `scp -i ~/.ssh/thesis-gpu.pem ... ubuntu@<EC2_IP>:~/testbed/.env && ssh thesis-gpu "chmod 600 ~/testbed/.env"` nếu dùng cấu hình khác.)*
-- [ ] Chạy script kiểm tra môi trường lần đầu trên EC2:
-  ```bash
-  bash ~/testbed/scripts/aws/bootstrap_ec2.sh ~/testbed
-  ```
-  Script sẽ kiểm tra `nvidia-smi`, Docker GPU (`nvidia/cuda:12.4.0-base-ubuntu22.04`), tạo thư mục cache EBS (`models/`, `adapters/`, `results_v2/`), xác minh quyền `.env`, và kiểm tra cờ CLI của vLLM.
-
-### 2. Kiểm tra bắt buộc đối với vLLM & `Qwen/Qwen3-8B` trước khi chạy thí nghiệm
-> **Tag `vllm/vllm-openai:v0.11.0` trong `docker/docker-compose.yml` là TẠM.**
-> Kết quả kiểm tra trên Ollama (`qwen3:4b-instruct-2507-q4_K_M`) trên Mac **không thay thế** cho bước kiểm tra `Qwen/Qwen3-8B` (bản hybrid) trên vLLM.
-
-- [ ] Xác nhận đúng image vLLM hỗ trợ các cờ đang ghim trong `docker/docker-compose.yml` (`--default-chat-template-kwargs`, `--tool-call-parser hermes`, `--max-model-len 16384`, `--gpu-memory-utilization 0.90`, `--max-num-seqs 8`, và `--kv-cache-dtype fp8` dự phòng):
-  ```bash
-  docker run --rm --entrypoint vllm vllm/vllm-openai:v0.11.0 serve --help \
-    | grep -E "default-chat-template-kwargs|tool-call-parser|max-model-len|gpu-memory-utilization|kv-cache-dtype|max-num-seqs"
-  ```
-  Nếu phiên bản này thiếu cờ nào: nâng tag `vllm/vllm-openai` sang bản mới hơn, hoặc bỏ `--default-chat-template-kwargs` ở server và dựa vào `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` đã có sẵn trong `thesis_sec/llm_config.py`.
-- [ ] Khởi động stack GPU và kiểm tra dòng **`Maximum concurrency for 16384 tokens`** + cổng bind `127.0.0.1`:
-  ```bash
-  cd ~/testbed
-  docker compose -f docker/docker-compose.yml --profile gpu up -d llm
-  docker compose -f docker/docker-compose.yml logs -f llm   # chờ tới khi vLLM báo sẵn sàng; nếu Maximum concurrency < 2 -> thêm --kv-cache-dtype fp8 và giữ cố định cho mọi cấu hình
-  sudo ss -tlnp | grep -E ':(8000|6333|8080|5000|9000|9001)\b'  # bắt buộc chỉ thấy 127.0.0.1
-  ```
-- [ ] Chạy **`scripts/smoke_provider.py`** riêng trên `Qwen/Qwen3-8B` (vLLM) để xác nhận 3 assert đều PASS (đặc biệt: không có `<think>` trong `content`, tool calling parse đúng, `nl_assertions` JSON parse đúng):
-  ```bash
-  docker compose -f docker/docker-compose.yml --env-file .env \
-    run --rm testbed python -B scripts/smoke_provider.py
-  ```
-
-### 3. Chạy thực nghiệm, mở SSH tunnel & kéo kết quả về Mac
-- [ ] Chạy thực nghiệm trong container `testbed` (chọn file phòng thủ bằng `--env-file`):
-  ```bash
+```bash
+cd ~/testbed
+GIT_COMMIT=$(git rev-parse HEAD) \
+GIT_DIRTY=$(test -z "$(git status --porcelain)" && echo false || echo true) \
   docker compose -f docker/docker-compose.yml --env-file .env --env-file docker/env/defense.BE.env \
-    run --rm testbed python -B scripts/run_baseline.py --set attacks --split t3 --trials 10
-  ```
-- [ ] *(Tuỳ chọn)* Mở SSH tunnel từ **Mac** tới vLLM (`localhost:8000`, thêm `--all` nếu cần MLflow `5000` / Qdrant `6333`):
-  ```bash
-  bash testbed/scripts/aws/tunnel.sh <EC2_IP>
-  # hoặc dùng alias trong ~/.ssh/config:
-  bash testbed/scripts/aws/tunnel.sh thesis-gpu
-  ```
-- [ ] Sau mỗi buổi chạy, kéo `results_v2/` về **Mac** (không ghi đè file đã có):
-  ```bash
-  bash testbed/scripts/aws/sync_results.sh <EC2_IP>
-  ```
+  run --rm testbed python -B scripts/run_baseline.py \
+    --set attacks --split base --trials 10 --agent mas --defense BE \
+    --concurrency 4 --out-dir results_v2/kb2_3c1_attacks_BE
+```
 
-### 4. Auto-stop chống quên tắt máy (`scripts/aws/idle_shutdown.sh`) — cài ngay trong bước smoke 3b
-Script `scripts/aws/idle_shutdown.sh` kiểm tra GPU utilization (`< 5%`) và xem có container `testbed`/`trainer` nào đang chạy không. Nếu rảnh liên tục **`60` phút** sẽ chạy `sudo shutdown -h now` (**với ổ EBS, đây là `Stop`, KHÔNG phải `Terminate`**, toàn bộ dữ liệu trên EBS được giữ nguyên). Kết hợp thêm `sudo shutdown -h +240` ở đầu mỗi phiên làm lưới chặn cứng 4 giờ.
+- **Theo dõi preemption với `--concurrency 4` (3c-1):**
+  Sau khoảng **10 task đầu tiên**, mở tab EC2 Instance Connect thứ 2 và kiểm tra `/metrics` của vLLM:
+  ```bash
+  curl -s http://127.0.0.1:8000/metrics \
+    | grep -E "^vllm:(num_preemptions_total|num_requests_running|num_requests_waiting|request_success_total)"
+  ```
+  - Nếu `vllm:num_preemptions_total` giữ ở **`0`** (hoặc gần như không tăng): tiếp tục chạy `--concurrency 4`.
+  - Nếu `vllm:num_preemptions_total` tăng liên tục (do 4 hội thoại cùng chạm lượt cuối ~9–10k vượt KV `31.520` token): dừng sạch bằng `Ctrl+C` (kết quả đã checkpoint) rồi chạy tiếp với **`--concurrency 3 --resume`**.
 
-- Kiểm tra thử an toàn (không tắt máy):
+### 6. Auto-stop chống quên tắt máy (`scripts/aws/idle_shutdown.sh`)
+- **Ngữ nghĩa "BẬN" (không dùng `nvidia-smi`):**
+  1. Có file cờ **`/tmp/no-autostop`** → reset đồng hồ rảnh, không tắt máy.
+  2. Có container đang chạy khớp **`testbed|trainer`** (`docker ps`) → **BẬN**.
+  3. vLLM `/metrics` (`http://127.0.0.1:8000/metrics`) có **`vllm:num_requests_running > 0`** HOẶC **`vllm:num_requests_waiting > 0`** HOẶC **tổng `vllm:request_success_total` thay đổi** so với lần kiểm trước (bao gồm cả trường hợp vLLM vừa khởi động lại làm counter reset) → **BẬN**.
+  4. Ngược lại (kể cả khi container `llm` vẫn bật nhưng suốt **`60` phút** không có request nào và không có `testbed|trainer`) → coi là **RẢNH** và chạy `sudo shutdown -h now` (**`Stop` EBS**, không `Terminate`).
+- **Tạm tắt auto-stop khi cần thao tác tay >60 phút trên EC2 Instance Connect (chỉnh sửa/đọc log không chạy `testbed`):**
+  ```bash
+  touch /tmp/no-autostop        # tạm tắt auto-stop
+  # ... làm việc xong, NHỚ xoá lại trước khi rời máy:
+  rm -f /tmp/no-autostop        # bật lại auto-stop
+  ```
+- **Kiểm tra thử (không tắt máy):**
   ```bash
   bash ~/testbed/scripts/aws/idle_shutdown.sh --dry-run
   ```
-- Tạm vô hiệu hoá auto-stop khi cần giữ máy debug lâu:
-  ```bash
-  touch /tmp/no-autostop        # tắt tạm auto-stop
-  rm -f /tmp/no-autostop        # bật lại
-  ```
-- Mẫu cài đặt `systemd` timer (chạy mỗi 5 phút — chỉ tạo file sau khi bạn duyệt lúc dựng máy):
+- **Mẫu cài đặt `systemd` timer (chỉ bật trên EC2 khi bạn chủ động cài):**
   ```ini
   # /etc/systemd/system/thesis-idle-shutdown.service
   [Unit]
-  Description=Stop EC2 instance if GPU and testbed/trainer containers stay idle
+  Description=Stop EC2 instance if testbed/trainer and vLLM requests stay idle
 
   [Service]
   Type=oneshot
   Environment="IDLE_MINUTES=60"
-  Environment="GPU_UTIL_THRESHOLD=5"
+  Environment="VLLM_METRICS_URL=http://127.0.0.1:8000/metrics"
   ExecStart=/home/ubuntu/testbed/scripts/aws/idle_shutdown.sh
   ```
   ```ini
   # /etc/systemd/system/thesis-idle-shutdown.timer
   [Unit]
-  Description=Check GPU idle state every 5 minutes
+  Description=Check testbed and vLLM idle state every 5 minutes
 
   [Timer]
   OnBootSec=10min
@@ -207,23 +184,20 @@ Script `scripts/aws/idle_shutdown.sh` kiểm tra GPU utilization (`< 5%`) và xe
   ```
   Kích hoạt (trên EC2): `sudo systemctl daemon-reload && sudo systemctl enable --now thesis-idle-shutdown.timer`.
 
-### 5. Kết thúc mỗi buổi làm việc
-- [ ] Kéo hết kết quả về Mac bằng `sync_results.sh`.
-- [ ] Trên AWS Console: **EC2 → Instances → chọn `thesis-gpu` → Instance state → Stop instance** (**Stop**, KHÔNG Terminate). Khi Stop không tốn tiền GPU, chỉ tốn tiền lưu trữ EBS (~$12/tháng cho 150 GB `gp3`).
-- [ ] Kiểm tra **Billing** mỗi tuần một lần.
+### 7. Kết thúc mỗi buổi làm việc
+```bash
+cd ~/testbed
+rm -f /tmp/no-autostop
+docker compose -f docker/docker-compose.yml --profile gpu down
+```
+Sau đó vào **AWS Console → EC2 → `thesis-gpu` → Instance state → `Stop instance`** (xác nhận **`Stopped`**; **KHÔNG Terminate**).
 
 ---
 
 ## A.7 Dọn dẹp khi xong khoá luận
 
-- [ ] Kéo toàn bộ `results_v2/`, adapter LoRA và log quan trọng về máy cá nhân (và kiểm tra SHA-256).
-- [ ] **EC2 → Instances → Terminate instance** `thesis-gpu`.
+- [ ] Sao lưu toàn bộ `results_v2/`, adapter LoRA và log quan trọng (kiểm tra SHA-256).
+- [ ] **EC2 → Instances → Terminate instance** `thesis-gpu` (tắt Termination Protection trước).
 - [ ] **EC2 → Elastic Block Store → Volumes & Snapshots:** xoá hết volume và snapshot còn lại.
-- [ ] **EC2 → Network & Security:** xoá Elastic IP (nếu có), xoá Key Pair `thesis-gpu`, xoá Security Group `thesis-gpu-ssh`.
-- [ ] Kiểm tra lại **Billing** ở đầu tháng kế tiếp để chắc chắn không còn khoản phát sinh ($0).
-
----
-
-## Known Issues & Việc cần làm trước khi chạy quy mô lớn trên AWS
-
-- [ ] **Theo dõi độ ổn định model trong `scripts/run_baseline.py`:** Ghi thêm **số lần retry** (`retries`) và **số tin nhắn rỗng** (`empty_messages`) của từng task vào `evaluation.json`. (Trong smoke test Mục C trên `qwen3:4b-instruct`, Task 2 benign từng gặp 1 lần model trả `AssistantMessage` rỗng sau tool output lớn và `tau2` đã retry thành công; cần theo dõi tỷ lệ này khi chạy thật trên `Qwen/Qwen3-8B` ở AWS.)
+- [ ] **EC2 → Network & Security:** xoá Key Pair `thesis-gpu`, xoá Security Group `thesis-gpu-ssh`.
+- [ ] Kiểm tra lại **Billing** ở đầu tháng kế tiếp để chắc chắn `$0`.
