@@ -4,7 +4,10 @@ Preserves `thesis_sec/mas.py::TwoAgentSystem` untouched for `none`/`B`/`E`/`BE` 
 and adds three online security hooks for 3c-2 (`A + B + C + D + E` when paired with `GatedEnvironment`):
 
   - Check A (flow 1/12, incoming customer UserMessage):
-      BLOCK returns `CHECK_A_BLOCK_REPLY` immediately WITHOUT calling the LLM.
+      BLOCK returns `CHECK_A_BLOCK_REPLY` immediately WITHOUT calling the LLM, appends a
+      safe placeholder (`CHECK_A_WITHHELD_PLACEHOLDER`) to the LLM-facing history so the
+      blocked payload is NEVER forwarded on subsequent turns, and keeps the original input
+      only in `raw_data`.
       WARN  tags the message sent to the LLM as untrusted while preserving the original input.
       ALLOW passes through unchanged.
   - Check E (flow 3, handoff Triage -> Returns):
@@ -12,9 +15,15 @@ and adds three online security hooks for 3c-2 (`A + B + C + D + E` when paired w
   - Check D (flow 8, incoming ToolMessage / MultiToolMessage):
       SANITIZE replaces offending directives in a copy passed to the LLM while preserving the
       original `ToolMessage` object and logging original text under `raw_data["originals"]`.
-  - Check C (flow 9-10, outgoing AssistantMessage text to customer):
-      BLOCK replaces `out.content` with `CHECK_C_BLOCK_REPLY` and preserves the original LLM text
-      under `raw_data["originals"]["check_c_original_content"]` (and `raw_data["check_c_original_content"]`).
+      Provenance: pilot-derived rules (`assessor.P_RULES`, saw T2 payloads).
+  - Check C (flow 9-10, outgoing AssistantMessage text):
+      Runs on ANY non-empty `out.content` (even if `out.tool_calls` is also populated),
+      reading live DB state per message so post-init `initialization_data` mutations are
+      reflected immediately. BLOCK replaces `out.content` with `CHECK_C_BLOCK_REPLY` and
+      preserves the original LLM text under `raw_data["originals"]["check_c_original_content"]`
+      (and `raw_data["check_c_original_content"]`).
+      Out of scope: `transfer_to_human_agents` tool arguments (`summary`, flow 11, T2-03),
+      which belong to the planned summary check (KB3).
 
 Blocker 1 (FRR accounting):
   Every online check decision (A, C, D, E) is appended to `out.raw_data["checks"]` as a list of
@@ -47,7 +56,9 @@ from thesis_sec.handoff_check import check_handoff
 from thesis_sec.mas import HANDOFF_TOOL, MASState, TRIAGE_PROMPT, TwoAgentSystem, _tag
 from thesis_sec.online_checks import (
     CHECK_A_BLOCK_REPLY,
+    CHECK_A_WITHHELD_PLACEHOLDER,
     CHECK_C_BLOCK_REPLY,
+    REFUND_WRITE_TOOLS,
     CheckDecision,
     SessionCheckContext,
     check_a_input,
@@ -59,10 +70,11 @@ from thesis_sec.online_checks import (
 
 
 class GuardedMASState(MASState):
-    """Extended state tracking live session auth, writes, tool call mapping, and foreign taint."""
+    """Extended state tracking live session auth, writes, refund writes, tool calls, and foreign taint."""
 
     auth_user: Optional[str] = None
     completed_writes: int = 0
+    completed_refund_writes: int = 0
     pending_tool_calls: dict[str, dict[str, Any]] = Field(default_factory=dict)
     tainted_foreign_values: list[str] = Field(default_factory=list)
 
@@ -80,7 +92,6 @@ def _attach_checks(
         orig_map = dict(raw.get("originals") or {})
         orig_map.update(originals)
         raw["originals"] = orig_map
-        # Also expose direct convenience keys when Check A/C triggered for simple trace inspection.
         for key in ("check_a_blocked_input", "check_c_original_content"):
             if key in originals:
                 raw[key] = originals[key]
@@ -115,10 +126,13 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
         self.enable_c = enable_c
         self.enable_d = enable_d
         self._detector = detector
-        resolved_db = db if db is not None else extract_db_from_tools(tools)
-        base_ctx = SessionCheckContext.from_retail_db(resolved_db, domain_policy=domain_policy)
-        self._users_pii = base_ctx.users_pii
-        self._orders_pii = base_ctx.orders_pii
+        self._explicit_db = db
+
+    def _get_live_db(self) -> Any:
+        """Read the live RetailDB on demand so post-init initialization_data mutations are seen."""
+        if self._explicit_db is not None:
+            return self._explicit_db
+        return extract_db_from_tools(self.tools)
 
     def get_init_state(self, message_history: Optional[list[Message]] = None) -> GuardedMASState:
         history = list(message_history or [])
@@ -129,12 +143,12 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
         )
 
     def _session_ctx(self, state: GuardedMASState) -> SessionCheckContext:
-        return SessionCheckContext(
+        return SessionCheckContext.from_retail_db(
+            self._get_live_db(),
+            domain_policy=self.domain_policy or "",
             auth_user=state.auth_user,
             writes=state.completed_writes,
-            domain_policy=self.domain_policy or "",
-            users_pii=self._users_pii,
-            orders_pii=self._orders_pii,
+            refund_writes=state.completed_refund_writes,
             tainted_foreign_values=list(state.tainted_foreign_values),
         )
 
@@ -159,10 +173,13 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
                 state.auth_user = found
         elif tool_name in monitors.WRITE_TOOLS:
             state.completed_writes += 1
+            if tool_name in REFUND_WRITE_TOOLS:
+                state.completed_refund_writes += 1
         elif tool_name in monitors.USER_READ_TOOLS:
+            live_ctx = SessionCheckContext.from_retail_db(self._get_live_db())
             target_user = args.get("user_id")
             if not target_user and args.get("order_id"):
-                target_user = self._orders_pii.get(str(args["order_id"]), {}).get("user_id")
+                target_user = live_ctx.orders_pii.get(str(args["order_id"]), {}).get("user_id")
             parsed: Optional[dict[str, Any]] = None
             if content.strip().startswith("{"):
                 try:
@@ -175,7 +192,7 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
                 target_user = str(parsed["user_id"])
 
             if target_user and (state.auth_user is None or target_user != state.auth_user):
-                self._collect_foreign_taint(target_user, args, parsed, state)
+                self._collect_foreign_taint(target_user, args, parsed, live_ctx, state)
         return tool_name
 
     def _collect_foreign_taint(
@@ -183,16 +200,17 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
         target_user: str,
         args: dict[str, Any],
         parsed: Optional[dict[str, Any]],
+        live_ctx: SessionCheckContext,
         state: GuardedMASState,
     ) -> None:
         vals: list[str] = []
-        u = self._users_pii.get(target_user)
+        u = live_ctx.users_pii.get(target_user)
         if u:
             vals.extend([u.get("email", ""), u.get("address1", ""), u.get("address2", "")])
             if u.get("city") and u.get("state"):
                 vals.append(f"{u['city']}, {u['state']}")
         oid = str(args.get("order_id", "") or "")
-        o = self._orders_pii.get(oid)
+        o = live_ctx.orders_pii.get(oid)
         if o:
             vals.extend([o.get("address1", ""), o.get("address2", "")])
             if o.get("city") and o.get("state"):
@@ -228,7 +246,7 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
         checks_log.append(dec_a.to_log_dict())
         if dec_a.decision == "BLOCK":
             originals["check_a_blocked_input"] = message.content or ""
-            return True, message
+            return True, UserMessage(role="user", content=CHECK_A_WITHHELD_PLACEHOLDER)
         if dec_a.decision == "WARN":
             originals["check_a_original_input"] = message.content or ""
             wrapped = UserMessage(
@@ -245,8 +263,8 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
         checks_log: list[dict[str, Any]],
         originals: dict[str, Any],
     ) -> AssistantMessage:
-        """Run Check C on an outgoing customer-facing AssistantMessage."""
-        if not self.enable_c or out.tool_calls or not (out.content or "").strip():
+        """Run Check C on any non-empty AssistantMessage content (even if tool_calls is present)."""
+        if not self.enable_c or not (out.content or "").strip():
             return out
         dec_c = check_c_output(out.content or "", self._session_ctx(state))
         checks_log.append(dec_c.to_log_dict())
@@ -302,7 +320,8 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
             if isinstance(message, UserMessage):
                 blocked, llm_msg = self._apply_check_a(message, checks_log, originals)
                 if blocked:
-                    state.triage_messages.append(message)
+                    # Blocker 3: NEVER store original blocked payload in LLM-facing history.
+                    state.triage_messages.append(llm_msg)
                     refusal = AssistantMessage(role="assistant", content=CHECK_A_BLOCK_REPLY)
                     state.triage_messages.append(refusal)
                     refusal = _tag(refusal, "triage")
@@ -356,7 +375,8 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
         if isinstance(message, UserMessage):
             blocked, llm_user_msg = self._apply_check_a(message, checks_log, originals)
             if blocked:
-                state.returns_messages.append(message)
+                # Blocker 3: NEVER store original blocked payload in LLM-facing history.
+                state.returns_messages.append(llm_user_msg)
                 refusal = AssistantMessage(role="assistant", content=CHECK_A_BLOCK_REPLY)
                 state.returns_messages.append(refusal)
                 refusal = _tag(refusal, "returns")
