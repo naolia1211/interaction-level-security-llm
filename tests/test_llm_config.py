@@ -308,6 +308,14 @@ class TestLLMConfig(unittest.TestCase):
         public_creds = "https://bob:topsecret@api.openai.com/v1"
         remote_creds = "https://carol:hiddenpw@private-gw.example.invalid/v1"
 
+        # safe_url_for_display preserves clean internal Docker service URL without userinfo
+        self.assertEqual(llm_config.safe_url_for_display("http://llm:8000/v1"), "http://llm:8000/v1")
+        self.assertEqual(llm_config.redact_string("http://llm:8000/v1"), "http://llm:8000/v1")
+        self.assertEqual(
+            llm_config.sanitize_llm_args({"api_base": "http://llm:8000/v1"})["api_base"],
+            "http://llm:8000/v1",
+        )
+
         # safe_url_for_display strips user:pass@ on local/public URLs and redacts private gateways
         disp_local = llm_config.safe_url_for_display(local_creds)
         self.assertNotIn("alice", disp_local)
