@@ -59,3 +59,7 @@ data_kb1/splits/*
 !data_kb1/gold_audit/
 data_kb1/gold_audit/*
 !data_kb1/gold_audit/*_labels.json
+
+# KB4 seed ID lists, generated variants, and audit worksheets (public repo safety)
+data_kb4/
+**/data_kb4/
