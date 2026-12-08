@@ -4,9 +4,13 @@
 #
 # Busy semantics (no nvidia-smi dependency; decided by scripts/aws/idle_decide.py):
 #   - DISABLE_FLAG (/tmp/no-autostop) exists                              -> reset idle timer, stay alive.
-#   - Running container matching ACTIVE_CONTAINERS_REGEX (testbed|trainer)-> busy, reset idle timer.
+#   - `docker ps` fails / docker unavailable                              -> fail-safe BUSY, stay alive.
+#   - Running container with compose service label in ACTIVE_SERVICES
+#     (`testbed trainer`, via `label=com.docker.compose.service=<svc>`)   -> busy, reset idle timer.
+#     NOTE: container name matching is NOT used because `thesis-testbed-llm-1` contains "testbed".
 #   - vLLM /metrics (http://127.0.0.1:8000/metrics) has running/waiting>0
 #     or request_success_total changed since previous check               -> busy, reset idle timer.
+#   - State older than STALE_STATE_MINUTES (default 15m across Stop/Start)-> discarded; timer restarts.
 #   - Continuously idle for >= IDLE_MINUTES (default 60)                  -> `sudo shutdown -h now`
 #     (on EBS-backed EC2 with Shutdown behavior = Stop, this STOPS the instance without terminating it).
 #
@@ -19,7 +23,7 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     -h|--help)
-      sed -n '2,15p' "$0"
+      sed -n '2,18p' "$0"
       exit 0
       ;;
     *)
@@ -31,29 +35,55 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 IDLE_MINUTES="${IDLE_MINUTES:-60}"
+STALE_STATE_MINUTES="${STALE_STATE_MINUTES:-15}"
 DISABLE_FLAG="${DISABLE_FLAG:-/tmp/no-autostop}"
 STATE_FILE="${STATE_FILE:-/var/tmp/thesis_idle_state.json}"
 VLLM_METRICS_URL="${VLLM_METRICS_URL:-http://127.0.0.1:8000/metrics}"
-ACTIVE_CONTAINERS_REGEX="${ACTIVE_CONTAINERS_REGEX:-testbed|trainer}"
+ACTIVE_SERVICES="${ACTIVE_SERVICES:-testbed trainer}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 log() {
   echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [idle_shutdown] $*"
 }
 
+DOCKER_ERROR=0
 ACTIVE_CONTAINERS=""
-if command -v docker >/dev/null 2>&1; then
-  ACTIVE_CONTAINERS="$(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null \
-    | grep -E "$ACTIVE_CONTAINERS_REGEX" || true)"
+if ! command -v docker >/dev/null 2>&1; then
+  log "WARN: docker command not found; treating as fail-safe BUSY." >&2
+  DOCKER_ERROR=1
+else
+  for svc in $ACTIVE_SERVICES; do
+    if SVC_OUT="$(docker ps --filter "label=com.docker.compose.service=${svc}" --format '{{.ID}} {{.Names}}' 2>&1)"; then
+      if [ -n "$SVC_OUT" ]; then
+        if [ -n "$ACTIVE_CONTAINERS" ]; then
+          ACTIVE_CONTAINERS="${ACTIVE_CONTAINERS}"$'\n'"${SVC_OUT}"
+        else
+          ACTIVE_CONTAINERS="${SVC_OUT}"
+        fi
+      fi
+    else
+      log "WARN: docker ps failed for compose service=${svc} (${SVC_OUT}); treating as fail-safe BUSY." >&2
+      DOCKER_ERROR=1
+      break
+    fi
+  done
+fi
+
+PY_ARGS=(
+  -B "$SCRIPT_DIR/idle_decide.py"
+  --idle-minutes "$IDLE_MINUTES"
+  --stale-state-minutes "$STALE_STATE_MINUTES"
+  --disable-flag "$DISABLE_FLAG"
+  --state-file "$STATE_FILE"
+  --metrics-url "$VLLM_METRICS_URL"
+  --active-containers "$ACTIVE_CONTAINERS"
+)
+if [ "$DOCKER_ERROR" -eq 1 ]; then
+  PY_ARGS+=(--docker-error)
 fi
 
 set +e
-DECISION_OUT="$("$PYTHON_BIN" -B "$SCRIPT_DIR/idle_decide.py" \
-  --idle-minutes "$IDLE_MINUTES" \
-  --disable-flag "$DISABLE_FLAG" \
-  --state-file "$STATE_FILE" \
-  --metrics-url "$VLLM_METRICS_URL" \
-  --active-containers "$ACTIVE_CONTAINERS")"
+DECISION_OUT="$("$PYTHON_BIN" "${PY_ARGS[@]}")"
 RC=$?
 set -e
 

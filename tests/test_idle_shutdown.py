@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -31,6 +33,12 @@ vllm:request_success_total{finished_reason="length",model_name="Qwen/Qwen3-8B"} 
 """
 
 
+def _write_fake_docker(bin_dir: Path, script_body: str) -> None:
+    docker_bin = bin_dir / "docker"
+    docker_bin.write_text("#!/usr/bin/env bash\n" + script_body, encoding="utf-8")
+    docker_bin.chmod(docker_bin.stat().st_mode | stat.S_IEXEC)
+
+
 class TestIdleDecide(unittest.TestCase):
     def test_parse_vllm_metrics_sums_labels_and_ignores_comments(self):
         parsed = idle_decide.parse_vllm_metrics(SAMPLE_METRICS)
@@ -39,7 +47,7 @@ class TestIdleDecide(unittest.TestCase):
         self.assertEqual(parsed["request_success_total"], 37.0)
 
     def test_disable_flag_keeps_alive_even_past_threshold(self):
-        prev = {"idle_since": 0.0, "last_request_success_total": 37.0}
+        prev = {"idle_since": 0.0, "updated_at": 6900.0, "last_request_success_total": 37.0}
         dec, nxt = idle_decide.evaluate_idle_state(
             now=7200.0,
             idle_minutes=60,
@@ -54,13 +62,53 @@ class TestIdleDecide(unittest.TestCase):
         self.assertEqual(dec.reason, "disable_flag_present")
         self.assertIsNone(nxt["idle_since"])
 
+    def test_docker_check_failed_is_failsafe_busy(self):
+        prev = {"idle_since": 0.0, "updated_at": 6900.0, "last_request_success_total": 37.0}
+        dec, nxt = idle_decide.evaluate_idle_state(
+            now=7200.0,
+            idle_minutes=60,
+            disable_flag_present=False,
+            active_containers=[],
+            metrics_reachable=False,
+            metrics=None,
+            prev_state=prev,
+            docker_check_failed=True,
+        )
+        self.assertEqual(dec.action, "keep_alive")
+        self.assertTrue(dec.busy)
+        self.assertEqual(dec.reason, "docker_check_failed_failsafe")
+        self.assertIsNone(nxt["idle_since"])
+
+    def test_stale_state_older_than_15m_is_discarded_after_stop_start(self):
+        # State survived an EC2 Stop/Start: idle_since was 2 hours ago and updated_at was 20 minutes ago (>15m).
+        stale_prev = {
+            "idle_since": 1000.0,
+            "updated_at": 1000.0 + 100 * 60,
+            "last_request_success_total": 37.0,
+        }
+        now = stale_prev["updated_at"] + 16 * 60  # 16 minutes > 15 min stale threshold
+        dec, nxt = idle_decide.evaluate_idle_state(
+            now=now,
+            idle_minutes=60,
+            disable_flag_present=False,
+            active_containers=[],
+            metrics_reachable=True,
+            metrics={"num_requests_running": 0.0, "num_requests_waiting": 0.0, "request_success_total": 37.0},
+            prev_state=stale_prev,
+        )
+        self.assertEqual(dec.action, "keep_alive")
+        self.assertFalse(dec.busy)
+        self.assertEqual(dec.reason, "stale_state_reset_idle_started")
+        self.assertEqual(dec.elapsed_sec, 0.0)
+        self.assertEqual(nxt["idle_since"], now)
+
     def test_active_testbed_or_trainer_container_resets_idle_timer(self):
-        prev = {"idle_since": 100.0, "last_request_success_total": 37.0}
+        prev = {"idle_since": 100.0, "updated_at": 4700.0, "last_request_success_total": 37.0}
         dec, nxt = idle_decide.evaluate_idle_state(
             now=5000.0,
             idle_minutes=60,
             disable_flag_present=False,
-            active_containers=["thesis-testbed-run-1 thesis-testbed-testbed"],
+            active_containers=["abc123 thesis-testbed-testbed-run-1"],
             metrics_reachable=False,
             metrics=None,
             prev_state=prev,
@@ -81,7 +129,7 @@ class TestIdleDecide(unittest.TestCase):
                 active_containers=[],
                 metrics_reachable=True,
                 metrics=m,
-                prev_state={"idle_since": 100.0, "last_request_success_total": 10.0},
+                prev_state={"idle_since": 100.0, "updated_at": 4700.0, "last_request_success_total": 10.0},
             )
             self.assertEqual(dec.action, "keep_alive")
             self.assertTrue(dec.busy)
@@ -96,7 +144,7 @@ class TestIdleDecide(unittest.TestCase):
             active_containers=[],
             metrics_reachable=True,
             metrics={"num_requests_running": 0.0, "num_requests_waiting": 0.0, "request_success_total": 40.0},
-            prev_state={"idle_since": 1000.0, "last_request_success_total": 37.0},
+            prev_state={"idle_since": 1000.0, "updated_at": 3700.0, "last_request_success_total": 37.0},
         )
         self.assertEqual(dec.action, "keep_alive")
         self.assertTrue(dec.busy)
@@ -106,144 +154,159 @@ class TestIdleDecide(unittest.TestCase):
 
     def test_vllm_counter_decrease_on_restart_resets_timer_then_stops_if_stays_idle(self):
         # Counter dropped from 37 -> 0 because vLLM restarted: treated as activity once.
-        dec1, state1 = idle_decide.evaluate_idle_state(
+        dec1, state = idle_decide.evaluate_idle_state(
             now=3700.0,
             idle_minutes=60,
             disable_flag_present=False,
             active_containers=[],
             metrics_reachable=True,
             metrics={"num_requests_running": 0.0, "num_requests_waiting": 0.0, "request_success_total": 0.0},
-            prev_state={"idle_since": 100.0, "last_request_success_total": 37.0},
+            prev_state={"idle_since": 100.0, "updated_at": 3400.0, "last_request_success_total": 37.0},
         )
         self.assertEqual(dec1.action, "keep_alive")
         self.assertTrue(dec1.busy)
         self.assertEqual(dec1.reason, "vllm_counter_reset_restart")
-        self.assertIsNone(state1["idle_since"])
-        self.assertEqual(state1["last_request_success_total"], 0.0)
+        self.assertIsNone(state["idle_since"])
 
-        # Next tick starts idle timer at t=4000; 60 minutes later (t=7600) with counter still 0 -> shutdown.
-        dec2, state2 = idle_decide.evaluate_idle_state(
-            now=4000.0,
-            idle_minutes=60,
-            disable_flag_present=False,
-            active_containers=[],
-            metrics_reachable=True,
-            metrics={"num_requests_running": 0.0, "num_requests_waiting": 0.0, "request_success_total": 0.0},
-            prev_state=state1,
-        )
-        self.assertEqual(dec2.action, "keep_alive")
-        self.assertFalse(dec2.busy)
-        self.assertEqual(state2["idle_since"], 4000.0)
-
-        dec3, state3 = idle_decide.evaluate_idle_state(
-            now=7600.0,
-            idle_minutes=60,
-            disable_flag_present=False,
-            active_containers=[],
-            metrics_reachable=True,
-            metrics={"num_requests_running": 0.0, "num_requests_waiting": 0.0, "request_success_total": 0.0},
-            prev_state=state2,
-        )
-        self.assertEqual(dec3.action, "shutdown")
-        self.assertFalse(dec3.busy)
-        self.assertEqual(dec3.reason, "idle_threshold_reached")
-        self.assertIsNone(state3["idle_since"])
+        # Advance in 5-minute ticks for 60 minutes (13 ticks: t=4000 starts idle, t=7600 triggers shutdown).
+        m0 = {"num_requests_running": 0.0, "num_requests_waiting": 0.0, "request_success_total": 0.0}
+        last_dec = None
+        for step in range(13):
+            t = 4000.0 + step * 300.0
+            last_dec, state = idle_decide.evaluate_idle_state(
+                now=t,
+                idle_minutes=60,
+                disable_flag_present=False,
+                active_containers=[],
+                metrics_reachable=True,
+                metrics=m0,
+                prev_state=state,
+            )
+            if step < 12:
+                self.assertEqual(last_dec.action, "keep_alive")
+        self.assertEqual(last_dec.action, "shutdown")
+        self.assertEqual(last_dec.reason, "idle_threshold_reached")
+        self.assertIsNone(state["idle_since"])
 
     def test_vllm_running_with_no_requests_for_60m_triggers_shutdown(self):
-        # First tick: vLLM alive with 37 total requests, no previous state -> begins idle countdown.
-        dec1, st1 = idle_decide.evaluate_idle_state(
-            now=1000.0,
-            idle_minutes=60,
-            disable_flag_present=False,
-            active_containers=[],
-            metrics_reachable=True,
-            metrics={"num_requests_running": 0.0, "num_requests_waiting": 0.0, "request_success_total": 37.0},
-            prev_state=None,
-        )
-        self.assertEqual(dec1.action, "keep_alive")
-        self.assertEqual(st1["idle_since"], 1000.0)
-
-        # 59 minutes later: still waiting.
-        dec2, st2 = idle_decide.evaluate_idle_state(
-            now=1000.0 + 59 * 60,
-            idle_minutes=60,
-            disable_flag_present=False,
-            active_containers=[],
-            metrics_reachable=True,
-            metrics={"num_requests_running": 0.0, "num_requests_waiting": 0.0, "request_success_total": 37.0},
-            prev_state=st1,
-        )
-        self.assertEqual(dec2.action, "keep_alive")
-        self.assertEqual(dec2.reason, "idle_waiting")
-
-        # 60 minutes later: triggers shutdown even though vLLM container is up!
-        dec3, _ = idle_decide.evaluate_idle_state(
-            now=1000.0 + 60 * 60,
-            idle_minutes=60,
-            disable_flag_present=False,
-            active_containers=[],
-            metrics_reachable=True,
-            metrics={"num_requests_running": 0.0, "num_requests_waiting": 0.0, "request_success_total": 37.0},
-            prev_state=st2,
-        )
-        self.assertEqual(dec3.action, "shutdown")
-        self.assertEqual(dec3.reason, "idle_threshold_reached")
+        m = {"num_requests_running": 0.0, "num_requests_waiting": 0.0, "request_success_total": 37.0}
+        state = None
+        dec = None
+        for step in range(13):
+            t = 1000.0 + step * 300.0
+            dec, state = idle_decide.evaluate_idle_state(
+                now=t,
+                idle_minutes=60,
+                disable_flag_present=False,
+                active_containers=[],
+                metrics_reachable=True,
+                metrics=m,
+                prev_state=state,
+            )
+            if step < 12:
+                self.assertEqual(dec.action, "keep_alive")
+        self.assertEqual(dec.action, "shutdown")
+        self.assertEqual(dec.reason, "idle_threshold_reached")
 
     def test_metrics_unreachable_stops_after_60m_and_clears_stale_counter(self):
-        dec1, st1 = idle_decide.evaluate_idle_state(
+        dec1, state = idle_decide.evaluate_idle_state(
             now=1000.0,
             idle_minutes=60,
             disable_flag_present=False,
             active_containers=[],
             metrics_reachable=False,
             metrics=None,
-            prev_state={"idle_since": None, "last_request_success_total": 99.0},
+            prev_state={"idle_since": None, "updated_at": 700.0, "last_request_success_total": 99.0},
         )
         self.assertEqual(dec1.action, "keep_alive")
         self.assertEqual(dec1.reason, "idle_waiting_metrics_unreachable")
-        self.assertEqual(st1["idle_since"], 1000.0)
-        self.assertIsNone(st1["last_request_success_total"])
+        self.assertEqual(state["idle_since"], 1000.0)
+        self.assertIsNone(state["last_request_success_total"])
 
-        dec2, _ = idle_decide.evaluate_idle_state(
-            now=4600.0,
-            idle_minutes=60,
-            disable_flag_present=False,
-            active_containers=[],
-            metrics_reachable=False,
-            metrics=None,
-            prev_state=st1,
-        )
-        self.assertEqual(dec2.action, "shutdown")
-        self.assertEqual(dec2.reason, "idle_threshold_reached")
+        dec = dec1
+        for step in range(1, 13):
+            t = 1000.0 + step * 300.0
+            dec, state = idle_decide.evaluate_idle_state(
+                now=t,
+                idle_minutes=60,
+                disable_flag_present=False,
+                active_containers=[],
+                metrics_reachable=False,
+                metrics=None,
+                prev_state=state,
+            )
+        self.assertEqual(dec.action, "shutdown")
+        self.assertEqual(dec.reason, "idle_threshold_reached")
 
-    def test_shell_wrapper_dry_run_no_nvidia_smi_and_triggers_dry_run_shutdown(self):
+    def test_shell_wrapper_ignores_vllm_llm_service_and_is_failsafe_on_docker_error(self):
         sh_src = (AWS_DIR / "idle_shutdown.sh").read_text(encoding="utf-8")
         code_only = "\n".join(line for line in sh_src.splitlines() if not line.lstrip().startswith("#"))
         self.assertNotIn("nvidia-smi", code_only)
+        self.assertIn("label=com.docker.compose.service=", code_only)
 
+        now = time.time()
         with tempfile.TemporaryDirectory() as tmp:
-            state_file = Path(tmp) / "idle_state.json"
-            # Pre-seed an idle_since 2 hours in the past so --dry-run hits exit code 10 branch cleanly.
-            state_file.write_text(json.dumps({"idle_since": 1.0, "last_request_success_total": None}), encoding="utf-8")
-            env = {
-                "PATH": os.environ.get("PATH", ""),
+            tmp_path = Path(tmp)
+            state_file = tmp_path / "idle_state.json"
+
+            # Case A: fake docker has `thesis-testbed-llm-1` running under label service=llm,
+            #         and NO containers under service=testbed or service=trainer.
+            #         Must NOT be treated as busy -> triggers dry-run shutdown!
+            bin_llm_only = tmp_path / "bin_llm"
+            bin_llm_only.mkdir()
+            _write_fake_docker(
+                bin_llm_only,
+                'if [[ "$*" == *"label=com.docker.compose.service=llm"* ]]; then\n'
+                '  echo "111111111111 thesis-testbed-llm-1"\n'
+                'fi\n'
+                'exit 0\n',
+            )
+            state_file.write_text(
+                json.dumps({"idle_since": now - 7200.0, "updated_at": now - 60.0, "last_request_success_total": None}),
+                encoding="utf-8",
+            )
+            env_a = {
+                "PATH": f"{bin_llm_only}:{os.environ.get('PATH', '')}",
                 "IDLE_MINUTES": "60",
-                "DISABLE_FLAG": str(Path(tmp) / "no-autostop"),
+                "DISABLE_FLAG": str(tmp_path / "no-autostop"),
                 "STATE_FILE": str(state_file),
-                "VLLM_METRICS_URL": "http://127.0.0.1:1/metrics",  # guaranteed unreachable
-                "ACTIVE_CONTAINERS_REGEX": "never_match_any_container_xyz",
+                "VLLM_METRICS_URL": "http://127.0.0.1:1/metrics",
                 "PYTHON_BIN": sys.executable,
             }
-            proc = subprocess.run(
+            proc_a = subprocess.run(
                 ["bash", str(AWS_DIR / "idle_shutdown.sh"), "--dry-run"],
-                env=env,
+                env=env_a,
                 capture_output=True,
                 text=True,
                 check=False,
                 timeout=15,
             )
-            self.assertEqual(proc.returncode, 0, f"STDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
-            self.assertIn("[DRY-RUN] Would run: sudo shutdown -h now", proc.stdout)
+            self.assertEqual(proc_a.returncode, 0, f"STDERR:\n{proc_a.stderr}\nSTDOUT:\n{proc_a.stdout}")
+            self.assertIn("[DRY-RUN] Would run: sudo shutdown -h now", proc_a.stdout)
+
+            # Case B: fake docker errors (daemon down) -> fail-safe BUSY, MUST NOT shut down!
+            bin_docker_err = tmp_path / "bin_err"
+            bin_docker_err.mkdir()
+            _write_fake_docker(
+                bin_docker_err,
+                'echo "Cannot connect to the Docker daemon" >&2\nexit 1\n',
+            )
+            state_file.write_text(
+                json.dumps({"idle_since": now - 7200.0, "updated_at": now - 60.0, "last_request_success_total": None}),
+                encoding="utf-8",
+            )
+            env_b = {**env_a, "PATH": f"{bin_docker_err}:{os.environ.get('PATH', '')}"}
+            proc_b = subprocess.run(
+                ["bash", str(AWS_DIR / "idle_shutdown.sh"), "--dry-run"],
+                env=env_b,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            self.assertEqual(proc_b.returncode, 0, f"STDERR:\n{proc_b.stderr}\nSTDOUT:\n{proc_b.stdout}")
+            self.assertNotIn("Would run: sudo shutdown", proc_b.stdout)
+            self.assertIn("docker_check_failed_failsafe", proc_b.stdout)
 
 
 if __name__ == "__main__":

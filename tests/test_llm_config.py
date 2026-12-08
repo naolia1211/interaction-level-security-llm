@@ -293,12 +293,50 @@ class TestLLMConfig(unittest.TestCase):
             self.assertIn("WARNING", buf3.getvalue())
             self.assertIn("GIT_COMMIT", buf3.getvalue())
 
-        # 4. Local .git fallback on host when env vars are unset
-        buf4 = io.StringIO()
-        meta4 = llm_config.resolve_git_metadata(env={}, repo_dir=ROOT, warn_stream=buf4)
-        self.assertNotEqual(meta4["git_commit"], "unknown")
-        self.assertIsInstance(meta4["git_dirty"], bool)
-        self.assertEqual(buf4.getvalue(), "")
+    @unittest.skipUnless((ROOT / ".git").exists(), "requires local .git directory")
+    def test_resolve_git_metadata_local_git_fallback(self):
+        import io
+
+        buf = io.StringIO()
+        meta = llm_config.resolve_git_metadata(env={}, repo_dir=ROOT, warn_stream=buf)
+        self.assertNotEqual(meta["git_commit"], "unknown")
+        self.assertIsInstance(meta["git_dirty"], bool)
+        self.assertEqual(buf.getvalue(), "")
+
+    def test_redact_url_userinfo_credentials_in_metadata(self):
+        local_creds = "http://alice:super-secret-pass@localhost:8000/v1"
+        public_creds = "https://bob:topsecret@api.openai.com/v1"
+        remote_creds = "https://carol:hiddenpw@private-gw.example.invalid/v1"
+
+        # safe_url_for_display strips user:pass@ on local/public URLs and redacts private gateways
+        disp_local = llm_config.safe_url_for_display(local_creds)
+        self.assertNotIn("alice", disp_local)
+        self.assertNotIn("super-secret-pass", disp_local)
+        self.assertIn(llm_config.REDACTED_KEY, disp_local)
+        self.assertIn("localhost:8000/v1", disp_local)
+
+        disp_public = llm_config.safe_url_for_display(public_creds)
+        self.assertNotIn("bob", disp_public)
+        self.assertNotIn("topsecret", disp_public)
+        self.assertIn("api.openai.com/v1", disp_public)
+
+        self.assertEqual(llm_config.safe_url_for_display(remote_creds), llm_config.REDACTED_GATEWAY)
+
+        # sanitize_llm_args & redact_string scrub user:pass@ everywhere
+        clean_args = llm_config.sanitize_llm_args(
+            {"api_base": local_creds, "note": f"proxy={public_creds}", "temperature": 0.0}
+        )
+        serialized = json.dumps(clean_args)
+        for leaked in ("alice", "super-secret-pass", "bob", "topsecret"):
+            self.assertNotIn(leaked, serialized)
+
+        # safe_config_metadata scrubs user:pass@ in api_base
+        cfgs = llm_config.resolve_all_configs(
+            env={"LLM_API_BASE": local_creds, "AGENT_MODEL": "openai/Qwen/Qwen3-8B", "USER_MODEL": "openai/Qwen/Qwen3-8B"}
+        )
+        meta_json = json.dumps(llm_config.safe_config_metadata(cfgs))
+        self.assertNotIn("super-secret-pass", meta_json)
+        self.assertNotIn("alice", meta_json)
 
     def test_sanitize_llm_args_and_safe_config_metadata_temperatures(self):
         secret = _FAKE_KEY_PREFIX + "judge-secret-999999999999"

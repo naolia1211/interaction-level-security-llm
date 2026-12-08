@@ -126,7 +126,7 @@ Container `testbed` cố ý **không mount `.git`**, nên bắt buộc truyền 
 ```bash
 cd ~/testbed
 GIT_COMMIT=$(git rev-parse HEAD) \
-GIT_DIRTY=$(test -z "$(git status --porcelain)" && echo false || echo true) \
+GIT_DIRTY=$(test -z "$(git status --porcelain --untracked-files=no)" && echo false || echo true) \
   docker compose -f docker/docker-compose.yml --env-file .env --env-file docker/env/defense.BE.env \
   run --rm testbed python -B scripts/run_baseline.py \
     --set attacks --split base --trials 10 --agent mas --defense BE \
@@ -145,9 +145,11 @@ GIT_DIRTY=$(test -z "$(git status --porcelain)" && echo false || echo true) \
 ### 6. Auto-stop chống quên tắt máy (`scripts/aws/idle_shutdown.sh`)
 - **Ngữ nghĩa "BẬN" (không dùng `nvidia-smi`):**
   1. Có file cờ **`/tmp/no-autostop`** → reset đồng hồ rảnh, không tắt máy.
-  2. Có container đang chạy khớp **`testbed|trainer`** (`docker ps`) → **BẬN**.
-  3. vLLM `/metrics` (`http://127.0.0.1:8000/metrics`) có **`vllm:num_requests_running > 0`** HOẶC **`vllm:num_requests_waiting > 0`** HOẶC **tổng `vllm:request_success_total` thay đổi** so với lần kiểm trước (bao gồm cả trường hợp vLLM vừa khởi động lại làm counter reset) → **BẬN**.
-  4. Ngược lại (kể cả khi container `llm` vẫn bật nhưng suốt **`60` phút** không có request nào và không có `testbed|trainer`) → coi là **RẢNH** và chạy `sudo shutdown -h now` (**`Stop` EBS**, không `Terminate`).
+  2. Lệnh `docker ps` lỗi hoặc không truy cập được Docker daemon → coi là **BẬN (fail-safe)**, không tắt máy.
+  3. Có container đang chạy với nhãn compose **`label=com.docker.compose.service=testbed`** hoặc **`trainer`** (không lọc theo tên container vì `thesis-testbed-llm-1` chứa chữ `testbed`) → **BẬN**.
+  4. vLLM `/metrics` (`http://127.0.0.1:8000/metrics`) có **`vllm:num_requests_running > 0`** HOẶC **`vllm:num_requests_waiting > 0`** HOẶC **tổng `vllm:request_success_total` thay đổi** so với lần kiểm trước (bao gồm cả trường hợp vLLM vừa khởi động lại làm counter reset) → **BẬN**.
+  5. State cũ hơn **`15` phút** (ví dụ còn sót trong `/var/tmp` sau khi Stop/Start máy) được tự động bỏ qua và đếm lại từ đầu.
+  6. Ngược lại (kể cả khi container `llm` vẫn bật nhưng suốt **`60` phút** không có request nào và không có service `testbed`/`trainer`) → coi là **RẢNH** và chạy `sudo shutdown -h now` (**`Stop` EBS**, không `Terminate`).
 - **Tạm tắt auto-stop khi cần thao tác tay >60 phút trên EC2 Instance Connect (chỉnh sửa/đọc log không chạy `testbed`):**
   ```bash
   touch /tmp/no-autostop        # tạm tắt auto-stop

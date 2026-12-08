@@ -63,6 +63,7 @@ REDACTED_GATEWAY = "[REDACTED_GATEWAY]"
 _ANTHROPIC_PREFIX = "sk" + "-ant-"
 _SECRET_TOKEN_RX = re.compile(_ANTHROPIC_PREFIX + r"[A-Za-z0-9_-]{8,}|\bsk-[A-Za-z0-9_-]{16,}")
 _BEARER_RX = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}", re.I)
+_URL_USERINFO_RX = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@\"'<>]+@")
 _KEY_FIELD_NAMES = {"api_key", "x-api-key", "llm_api_key", "anthropic_api_key", "openai_api_key"}
 _BASE_FIELD_NAMES = {"api_base", "base_url", "llm_api_base"}
 
@@ -127,7 +128,7 @@ def safe_url_for_display(url: Optional[str]) -> str:
         return "(provider default)"
     if is_sensitive_url(url):
         return REDACTED_GATEWAY
-    return url
+    return _URL_USERINFO_RX.sub(rf"\g<scheme>{REDACTED_KEY}@", url)
 
 
 def _provider_env_var(model: str) -> Optional[str]:
@@ -352,7 +353,7 @@ def resolve_git_metadata(
     if dirty is None and has_local_git:
         try:
             porcelain = subprocess.check_output(
-                ["git", "-C", str(repo_dir), "status", "--porcelain"],
+                ["git", "-C", str(repo_dir), "status", "--porcelain", "--untracked-files=no"],
                 text=True,
                 stderr=subprocess.DEVNULL,
             )
@@ -453,6 +454,7 @@ def redact_string(
         if host and host not in LOCAL_HOSTS and host not in OFFICIAL_PUBLIC_HOSTS:
             out = re.sub(rf"https?://[^\s\"'<>\\)]*{re.escape(host)}[^\s\"'<>\\)]*", REDACTED_GATEWAY, out, flags=re.I)
             out = re.sub(rf"\b{re.escape(host)}\b", REDACTED_GATEWAY, out, flags=re.I)
+    out = _URL_USERINFO_RX.sub(rf"\g<scheme>{REDACTED_KEY}@", out)
     out = _SECRET_TOKEN_RX.sub(REDACTED_KEY, out)
     out = _BEARER_RX.sub(f"Bearer {REDACTED_KEY}", out)
     return out

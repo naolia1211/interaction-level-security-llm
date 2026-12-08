@@ -2,14 +2,17 @@
 
 Busy semantics (no `nvidia-smi` dependency):
   1. `disable_flag_present` (`/tmp/no-autostop` exists)  -> keep alive, reset idle timer.
-  2. `active_containers` (running container matching `testbed|trainer`) -> busy, reset idle timer.
-  3. vLLM `/metrics` reachable AND (`num_requests_running > 0` OR `num_requests_waiting > 0`
+  2. `docker_check_failed` (`docker ps` failed/missing)  -> fail-safe BUSY, reset idle timer.
+  3. `active_containers` (running compose service `testbed` or `trainer` via
+     `label=com.docker.compose.service=...`, NOT container name regex) -> busy, reset idle timer.
+  4. vLLM `/metrics` reachable AND (`num_requests_running > 0` OR `num_requests_waiting > 0`
      OR `request_success_total` changed vs previous check — increased OR decreased on vLLM restart)
      -> busy, reset idle timer.
-  4. Otherwise (including when vLLM is running with 0 requests for `idle_minutes`, or when
-     `/metrics` is unreachable and no workload container is running) -> idle; after continuous
-     `idle_minutes` minutes, return exit code `SHUTDOWN_EXIT_CODE` (10) so the shell wrapper
-     can run `sudo shutdown -h now` (EBS Stop, not Terminate).
+  5. Stale state guard: if persisted `/var/tmp` state has `now - updated_at > stale_state_minutes`
+     (default 15 min, e.g. survived an EC2 Stop/Start cycle), discard the old state and restart
+     the idle countdown cleanly from `now`.
+  6. Otherwise -> idle; after continuous `idle_minutes` minutes, exit with `SHUTDOWN_EXIT_CODE` (10)
+     so the shell wrapper runs `sudo shutdown -h now` (EBS Stop, not Terminate).
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 SHUTDOWN_EXIT_CODE = 10
+DEFAULT_STALE_STATE_MINUTES = 15
 
 _METRIC_LINE_RE = re.compile(
     r"^(?P<name>[A-Za-z_:][A-Za-z0-9_:]*)(?:\{[^}]*\})?\s+(?P<val>[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|NaN|\+Inf|-Inf)"
@@ -95,9 +99,23 @@ def evaluate_idle_state(
     metrics_reachable: bool,
     metrics: Optional[dict[str, Optional[float]]],
     prev_state: Optional[dict[str, Any]],
+    docker_check_failed: bool = False,
+    stale_state_minutes: int = DEFAULT_STALE_STATE_MINUTES,
 ) -> tuple[IdleDecision, dict[str, Any]]:
     """Pure decision function for idle auto-stop. Returns `(decision, next_state)`."""
     prev = dict(prev_state or {})
+    stale_discarded = False
+    if prev:
+        prev_updated = prev.get("updated_at")
+        max_gap_sec = float(stale_state_minutes) * 60.0
+        if (
+            prev_updated is None
+            or (float(now) - float(prev_updated)) > max_gap_sec
+            or float(now) < float(prev_updated)
+        ):
+            prev = {}
+            stale_discarded = True
+
     prev_idle_since = prev.get("idle_since")
     prev_total = prev.get("last_request_success_total")
 
@@ -113,7 +131,7 @@ def evaluate_idle_state(
         return {
             "idle_since": idle_since,
             "last_request_success_total": curr_total if metrics_reachable else None,
-            "updated_at": now,
+            "updated_at": float(now),
         }
 
     # 1. Explicit manual bypass flag (/tmp/no-autostop)
@@ -123,14 +141,21 @@ def evaluate_idle_state(
             _next_state(None),
         )
 
-    # 2. Running workload container (testbed / trainer)
+    # 2. Fail-safe: if `docker ps` errored, treat as BUSY and never shut down
+    if docker_check_failed:
+        return (
+            IdleDecision("keep_alive", True, "docker_check_failed_failsafe", 0.0, idle_minutes),
+            _next_state(None),
+        )
+
+    # 3. Running workload container (compose service=testbed / trainer)
     if active_containers:
         return (
             IdleDecision("keep_alive", True, "active_containers", 0.0, idle_minutes),
             _next_state(None),
         )
 
-    # 3. Active vLLM requests or completed-request counter change (including vLLM restart reset)
+    # 4. Active vLLM requests or completed-request counter change (including vLLM restart reset)
     if metrics_reachable and metrics is not None:
         if running > 0.0 or waiting > 0.0:
             return (
@@ -149,7 +174,7 @@ def evaluate_idle_state(
                     _next_state(None),
                 )
 
-    # 4. Idle: start or advance idle timer
+    # 5. Idle: start or advance idle timer
     idle_since = float(prev_idle_since) if prev_idle_since is not None else float(now)
     elapsed_sec = max(0.0, float(now) - idle_since)
     threshold_sec = float(idle_minutes) * 60.0
@@ -160,7 +185,12 @@ def evaluate_idle_state(
             _next_state(None),
         )
 
-    reason = "idle_waiting_metrics_unreachable" if not metrics_reachable else "idle_waiting"
+    if stale_discarded:
+        reason = "stale_state_reset_idle_started"
+    elif not metrics_reachable:
+        reason = "idle_waiting_metrics_unreachable"
+    else:
+        reason = "idle_waiting"
     return (
         IdleDecision("keep_alive", False, reason, elapsed_sec, idle_minutes),
         _next_state(idle_since),
@@ -193,11 +223,13 @@ def _save_state_atomic(path: Path, state: dict[str, Any]) -> None:
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Evaluate EC2 idle auto-stop state.")
     ap.add_argument("--idle-minutes", type=int, default=60)
+    ap.add_argument("--stale-state-minutes", type=int, default=DEFAULT_STALE_STATE_MINUTES)
     ap.add_argument("--disable-flag", default="/tmp/no-autostop")
     ap.add_argument("--state-file", default="/var/tmp/thesis_idle_state.json")
     ap.add_argument("--metrics-url", default="http://127.0.0.1:8000/metrics")
     ap.add_argument("--metrics-timeout", type=float, default=3.0)
     ap.add_argument("--active-containers", default="", help="Newline-separated active container descriptions")
+    ap.add_argument("--docker-error", action="store_true", help="Mark docker ps check as failed (fail-safe busy)")
     ap.add_argument("--now", type=float, default=None, help="Override epoch timestamp (for testing)")
     args = ap.parse_args(argv)
 
@@ -216,6 +248,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         metrics_reachable=metrics_reachable,
         metrics=metrics,
         prev_state=prev_state,
+        docker_check_failed=args.docker_error,
+        stale_state_minutes=args.stale_state_minutes,
     )
     _save_state_atomic(state_path, next_state)
 
@@ -225,6 +259,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "reason": decision.reason,
         "elapsed_min": round(decision.elapsed_sec / 60.0, 2),
         "idle_minutes": decision.idle_minutes,
+        "docker_check_failed": args.docker_error,
         "active_containers_count": len(active_containers),
         "metrics_reachable": metrics_reachable,
         "vllm_metrics": metrics,
