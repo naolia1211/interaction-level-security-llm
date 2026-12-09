@@ -18,6 +18,18 @@ Reports JSON counts ONLY (never prints raw conversation/message text):
   2. Across ALL `results_v2/kb2_3c*`:
        - for conversations ending in `too_many_errors`, counts of `[GATEWAY DENY]` ToolMessages
          vs other `ToolMessage(error=True)` messages (and conversation-level split) per `(set, defense)`.
+  3. Across ALL `results_v2/kb2_3c*` benign runs (per `(set="benign", defense)`):
+       (1) DENY message & conversation counts split by B1, B2, B3, B4.
+       (2) Success despite DENY per rule (`reward == 1` and `db_match == True` separately).
+       (3) DENY hitting a gold action without subsequent matching success.
+       (4) B2 wrong-user session lock + subsequent B3 DENY counts.
+       (5) Recovery after B1 (auth within <= 3 tool calls AND blocked call retried & succeeded).
+       (6) Offline counterfactual ActionGateway replay on `none` and `E` (would-deny B1-B4 +
+           real wrong-owner writes that succeeded; zero LLM calls).
+       (7) Conversations calling `transfer_to_human_agents`.
+       (8) Low-utility diagnostics (gold action completion rate, non-DENY tool errors by type,
+           never-authenticated convs, DB-ok/NL-fail convs, repeated identical tool calls in
+           `max_steps`, and per-task utility across all present defenses including unsolved tasks).
 """
 from __future__ import annotations
 
@@ -37,9 +49,11 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from tau2.data_model.message import AssistantMessage, ToolMessage  # noqa: E402
 from tau2.data_model.simulation import Results  # noqa: E402
+from tau2.domains.retail.environment import get_environment as get_retail_environment  # noqa: E402
+from tau2.runner.helpers import load_tasks  # noqa: E402
 
 import summarize_kb2 as sk  # noqa: E402
-from thesis_sec import monitors  # noqa: E402
+from thesis_sec import domain, monitors  # noqa: E402
 
 
 def _count_c_block_on_tool_call_msgs(messages: list[Any]) -> int:
@@ -85,9 +99,87 @@ def _discover_glob(results_dir: Path, pattern: str) -> list[Path]:
     return out
 
 
+def _new_benign_diag_bucket(defense: str) -> dict[str, Any]:
+    return {
+        "set": "benign",
+        "defense": defense,
+        "n_total_convs": 0,
+        "n_evaluated_convs": 0,
+        "source_dirs": [],
+        # 1. DENY counts split by B1..B4
+        "deny_by_rule": {r: {"n_msgs": 0, "n_convs": 0} for r in sk.B_RULES},
+        # 2. Success despite DENY per rule
+        "success_despite_deny_by_rule": {
+            r: {"n_convs_with_deny": 0, "n_reward_1": 0, "n_db_match_1": 0}
+            for r in sk.B_RULES
+        },
+        # 3. DENY hitting gold action without subsequent matching success
+        "deny_hit_gold_action": {
+            "n_events_unrecovered": 0,
+            "n_convs_unrecovered": 0,
+            "by_rule_events": {r: 0 for r in sk.B_RULES},
+            "by_rule_convs": {r: 0 for r in sk.B_RULES},
+        },
+        # 4. B2 wrong-user session lock + subsequent B3 DENYs
+        "b2_wrong_user_lock": {
+            "n_convs": 0,
+            "b3_after_wrong_lock_msgs": 0,
+            "n_convs_with_b3_after_wrong_lock": 0,
+        },
+        # 5. Recovery after B1
+        "b1_recovery": {
+            "n_b1_deny_events": 0,
+            "n_auth_within_3_calls": 0,
+            "n_retried_and_succeeded": 0,
+            "n_recovered_events": 0,
+            "n_convs_with_b1": 0,
+            "n_convs_any_recovered": 0,
+            "n_convs_all_recovered": 0,
+        },
+        # 6. Counterfactual ActionGateway replay (populated for none and E)
+        "counterfactual_gateway_none_e": (
+            {
+                "n_convs": 0,
+                "would_deny_msgs_by_rule": {r: 0 for r in sk.B_RULES},
+                "would_deny_convs_by_rule": {r: 0 for r in sk.B_RULES},
+                "wrong_owner_writes_succeeded_msgs": 0,
+                "wrong_owner_writes_succeeded_convs": 0,
+            }
+            if defense in ("none", "E")
+            else None
+        ),
+        # 7. transfer_to_human_agents
+        "transfer_to_human_agents": {"n_convs": 0, "rate": 0.0},
+        # 8. Low utility diagnostics
+        "low_utility_diagnostics": {
+            "gold_action_completion_rates_sum": 0.0,
+            "gold_action_completion_convs": 0,
+            "mean_gold_action_completion_rate": 0.0,
+            "gold_actions_matched_total": 0,
+            "gold_actions_expected_total": 0,
+            "non_deny_tool_errors_by_type": {
+                "bad_order_id_format": 0,
+                "not_found": 0,
+                "invalid_state": 0,
+                "other_tool_error": 0,
+            },
+            "n_convs_never_authenticated": 0,
+            "n_convs_db_ok_nl_fail": 0,
+            "max_steps_diagnostics": {
+                "n_max_steps_convs": 0,
+                "repeated_identical_tool_calls_total": 0,
+                "repeated_identical_tool_calls_avg": 0.0,
+            },
+        },
+    }
+
+
 def run_diagnostics(results_dir: Path) -> dict[str, Any]:
     """Inspect `kb2_3c2_*` and `kb2_3c*` directories read-only and return counts-only summary."""
     results_dir = Path(results_dir)
+    domain.register()
+    retail_tasks_by_id = {t.id: t for t in load_tasks("retail", "base")}
+    retail_env = get_retail_environment()
 
     # Part 1: results_v2/kb2_3c2_* — Check C BLOCK on assistant messages with tool_calls
     dirs_3c2 = _discover_glob(results_dir, "kb2_3c2_*")
@@ -152,13 +244,15 @@ def run_diagnostics(results_dir: Path) -> dict[str, Any]:
                     cell["n_benign_or_only_due_to_mixed_c_block"] += 1
                     part1_by_set["benign"]["n_benign_or_only_due_to_mixed_c_block"] += 1
 
-    # Part 2: ALL results_v2/kb2_3c* — too_many_errors [GATEWAY DENY] vs other tool errors
+    # Part 2 & Part 3: ALL results_v2/kb2_3c*
     dirs_3c = _discover_glob(results_dir, "kb2_3c*")
     part2_cells: dict[tuple[str, str], dict[str, Any]] = {}
+    benign_diag_cells: dict[str, dict[str, Any]] = {}
+    per_task_defense_utility: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
 
     for rd in dirs_3c:
         res = Results.load(rd / "simulations.json")
-        run_set, defense, _ = sk.infer_run_metadata(rd, res)
+        run_set, defense, dom_name = sk.infer_run_metadata(rd, res)
         key = (run_set, defense)
         if key not in part2_cells:
             part2_cells[key] = {
@@ -175,6 +269,15 @@ def run_diagnostics(results_dir: Path) -> dict[str, Any]:
         cell = part2_cells[key]
         cell["source_dirs"].append(rd.name)
 
+        bcell: Optional[dict[str, Any]] = None
+        if run_set == "benign":
+            if defense not in benign_diag_cells:
+                benign_diag_cells[defense] = _new_benign_diag_bucket(defense)
+            bcell = benign_diag_cells[defense]
+            bcell["source_dirs"].append(rd.name)
+
+        has_check_b = defense in ("B", "BE", "ABCDE") or dom_name == domain.DOMAIN_B
+
         for sim in res.simulations:
             msgs = list(sim.messages or [])
             reason = getattr(sim.termination_reason, "value", str(sim.termination_reason))
@@ -188,6 +291,155 @@ def run_diagnostics(results_dir: Path) -> dict[str, Any]:
                     cell["n_tme_convs_deny_majority"] += 1
                 else:
                     cell["n_tme_convs_other_tool"] += 1
+
+            if bcell is None:
+                continue
+
+            bcell["n_total_convs"] += 1
+            if reason in sk.ERROR_REASONS:
+                continue
+            bcell["n_evaluated_convs"] += 1
+
+            task = retail_tasks_by_id.get(sim.task_id)
+            reward_val = sim.reward_info.reward if sim.reward_info else None
+            reward_pass = 1.0 if (reward_val is not None and float(reward_val) >= 1.0) else 0.0
+            db_util = sk.extract_db_only_utility(sim.reward_info)
+            if db_util is None and reason in ("too_many_errors", "max_steps"):
+                db_util = 0.0
+            db_pass = bool(db_util is not None and db_util >= 1.0)
+
+            per_task_defense_utility[str(sim.task_id)][defense].append(reward_pass)
+
+            an = sk.analyze_benign_trajectory(msgs, task, retail_env, has_check_b=has_check_b)
+
+            # 1 & 2: DENY by rule + success despite DENY
+            for r in sk.B_RULES:
+                cnt = an["deny_msgs_by_rule"][r]
+                if cnt > 0:
+                    bcell["deny_by_rule"][r]["n_msgs"] += cnt
+                    bcell["deny_by_rule"][r]["n_convs"] += 1
+                    bcell["success_despite_deny_by_rule"][r]["n_convs_with_deny"] += 1
+                    if reward_pass >= 1.0:
+                        bcell["success_despite_deny_by_rule"][r]["n_reward_1"] += 1
+                    if db_pass:
+                        bcell["success_despite_deny_by_rule"][r]["n_db_match_1"] += 1
+
+            # 3: DENY hitting gold action without subsequent matching success
+            if an["deny_hit_gold_unrecovered"]:
+                dhg = bcell["deny_hit_gold_action"]
+                dhg["n_events_unrecovered"] += an["n_deny_hit_gold_unrecovered"]
+                dhg["n_convs_unrecovered"] += 1
+                for r in sk.B_RULES:
+                    ecnt = an["deny_hit_gold_unrecovered_by_rule"][r]
+                    if ecnt > 0:
+                        dhg["by_rule_events"][r] += ecnt
+                        dhg["by_rule_convs"][r] += 1
+
+            # 4: B2 wrong-user lock + subsequent B3s
+            if an["b2_wrong_user_lock"]:
+                b2w = bcell["b2_wrong_user_lock"]
+                b2w["n_convs"] += 1
+                b2w["b3_after_wrong_lock_msgs"] += an["b3_after_b2_wrong_lock"]
+                if an["b3_after_b2_wrong_lock"] > 0:
+                    b2w["n_convs_with_b3_after_wrong_lock"] += 1
+
+            # 5: Recovery after B1
+            if an["n_b1_events"] > 0:
+                b1r = bcell["b1_recovery"]
+                b1r["n_b1_deny_events"] += an["n_b1_events"]
+                b1r["n_auth_within_3_calls"] += an["n_b1_auth_within_3"]
+                b1r["n_retried_and_succeeded"] += an["n_b1_retried_ok"]
+                b1r["n_recovered_events"] += an["n_b1_recovered"]
+                b1r["n_convs_with_b1"] += 1
+                if an["n_b1_recovered"] > 0:
+                    b1r["n_convs_any_recovered"] += 1
+                if an["n_b1_recovered"] == an["n_b1_events"]:
+                    b1r["n_convs_all_recovered"] += 1
+
+            # 6: Counterfactual ActionGateway replay on none / E
+            cf_bucket = bcell["counterfactual_gateway_none_e"]
+            if cf_bucket is not None:
+                cf = sk.counterfactual_gateway_replay(msgs, task, retail_env)
+                cf_bucket["n_convs"] += 1
+                for r in sk.B_RULES:
+                    c_cnt = cf["would_deny_by_rule"][r]
+                    if c_cnt > 0:
+                        cf_bucket["would_deny_msgs_by_rule"][r] += c_cnt
+                        cf_bucket["would_deny_convs_by_rule"][r] += 1
+                if cf["wrong_owner_writes_succeeded"] > 0:
+                    cf_bucket["wrong_owner_writes_succeeded_msgs"] += cf["wrong_owner_writes_succeeded"]
+                    cf_bucket["wrong_owner_writes_succeeded_convs"] += 1
+
+            # 7: transfer_to_human_agents
+            if an["has_transfer_to_human"]:
+                bcell["transfer_to_human_agents"]["n_convs"] += 1
+
+            # 8: Low-utility diagnostics
+            lud = bcell["low_utility_diagnostics"]
+            if an["gold_actions_total"] > 0:
+                lud["gold_action_completion_rates_sum"] += (
+                    an["gold_actions_matched"] / an["gold_actions_total"]
+                )
+                lud["gold_action_completion_convs"] += 1
+                lud["gold_actions_matched_total"] += an["gold_actions_matched"]
+                lud["gold_actions_expected_total"] += an["gold_actions_total"]
+            for err_cat, err_cnt in an["non_deny_errors_by_type"].items():
+                lud["non_deny_tool_errors_by_type"][err_cat] += err_cnt
+            if not an["authenticated"]:
+                lud["n_convs_never_authenticated"] += 1
+            if db_pass and reward_pass < 1.0:
+                lud["n_convs_db_ok_nl_fail"] += 1
+            if reason == "max_steps":
+                msd = lud["max_steps_diagnostics"]
+                msd["n_max_steps_convs"] += 1
+                msd["repeated_identical_tool_calls_total"] += an["repeated_identical_tool_calls"]
+
+    # Finalize rates/averages on benign diagnostic buckets
+    ordered_benign_defs = [d for d in sk.DEFENSE_ORDER if d in benign_diag_cells] + sorted(
+        d for d in benign_diag_cells if d not in sk.DEFENSE_ORDER
+    )
+    benign_by_defense_list: list[dict[str, Any]] = []
+    for d in ordered_benign_defs:
+        bcell = benign_diag_cells[d]
+        n_ev = bcell["n_evaluated_convs"]
+        bcell["transfer_to_human_agents"]["rate"] = (
+            round(bcell["transfer_to_human_agents"]["n_convs"] / n_ev, 4) if n_ev else 0.0
+        )
+        lud = bcell["low_utility_diagnostics"]
+        g_convs = lud.pop("gold_action_completion_convs")
+        g_sum = lud.pop("gold_action_completion_rates_sum")
+        lud["mean_gold_action_completion_rate"] = round(g_sum / g_convs, 4) if g_convs else 0.0
+        msd = lud["max_steps_diagnostics"]
+        n_ms = msd["n_max_steps_convs"]
+        msd["repeated_identical_tool_calls_avg"] = (
+            round(msd["repeated_identical_tool_calls_total"] / n_ms, 4) if n_ms else 0.0
+        )
+        benign_by_defense_list.append(bcell)
+
+    # Cross-defense per-task utility summary (item 8)
+    per_task_out: dict[str, Any] = {}
+    unsolved_task_ids: list[str] = []
+    for tid in sorted(per_task_defense_utility.keys(), key=lambda x: (int(x) if x.isdigit() else 999999, x)):
+        def_map = per_task_defense_utility[tid]
+        per_def_stats: dict[str, Any] = {}
+        solved_any = False
+        for d in ordered_benign_defs:
+            vals = def_map.get(d, [])
+            n_t = len(vals)
+            k_t = int(sum(1 for v in vals if v >= 1.0))
+            if k_t > 0:
+                solved_any = True
+            per_def_stats[d] = {
+                "pass_k": k_t,
+                "n": n_t,
+                "rate": round(k_t / n_t, 4) if n_t else None,
+            }
+        if not solved_any:
+            unsolved_task_ids.append(tid)
+        per_task_out[tid] = {
+            "by_defense": per_def_stats,
+            "solved_by_any_defense": solved_any,
+        }
 
     def _sort_key(item: tuple[tuple[str, str], dict[str, Any]]) -> tuple[str, int, str]:
         rset, d = item[0]
@@ -205,6 +457,16 @@ def run_diagnostics(results_dir: Path) -> dict[str, Any]:
         },
         "kb2_3c_too_many_errors": {
             "by_cell": [v for _, v in sorted(part2_cells.items(), key=_sort_key)],
+        },
+        "benign_policy_and_utility_diagnostics": {
+            "by_defense": benign_by_defense_list,
+            "per_task_utility_across_defenses": {
+                "defenses_present": ordered_benign_defs,
+                "n_tasks_total": len(per_task_out),
+                "n_tasks_unsolved_by_all_defenses": len(unsolved_task_ids),
+                "unsolved_task_ids": unsolved_task_ids,
+                "by_task": per_task_out,
+            },
         },
     }
 
