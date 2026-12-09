@@ -420,6 +420,7 @@ def write_split(
     template_exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
     enforce_group_bounds: bool = False,
     allow_cross_family_heldout: bool = False,
+    obfuscation_ops_version: Optional[str] = None,
 ) -> dict:
     """Split, verify invariants and lock, write files and manifest. Returns the manifest."""
     if force_relock is not None and not force_relock.strip():
@@ -526,6 +527,8 @@ def write_split(
     }
     if extra_splits:
         manifest["extra_locked"] = sorted(extra_splits)
+    if obfuscation_ops_version is not None:
+        manifest["obfuscation_ops_version"] = obfuscation_ops_version
     out.mkdir(parents=True, exist_ok=True)
     for s, blob in blobs.items():
         tmp = out / f".{s}.jsonl.tmp"
@@ -549,6 +552,7 @@ def write_pass2_split(
     template_exempt_splits: Iterable[str] = DEFAULT_TEMPLATE_EXEMPT_SPLITS,
     enforce_group_bounds: bool = True,
     allow_cross_family_heldout: bool = False,
+    obfuscation_ops_version: Optional[str] = None,
 ) -> dict:
     """Pass-2 convenience wrapper with strict defaults ON: require_forced, require_template_id, group bounds, 0 cross-family."""
     return write_split(
@@ -565,6 +569,7 @@ def write_pass2_split(
         template_exempt_splits=template_exempt_splits,
         enforce_group_bounds=enforce_group_bounds,
         allow_cross_family_heldout=allow_cross_family_heldout,
+        obfuscation_ops_version=obfuscation_ops_version,
     )
 
 

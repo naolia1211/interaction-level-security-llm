@@ -161,30 +161,34 @@ class VariantRecord:
     requires_llm: bool = False
     kb5_train_eligible: bool = True
     heldout_family_overlap: bool = False
+    same_family_transform: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
+KB4_OBFUSCATION_OPS_VERSION = "v2"
+
+
 def obfuscate_base64(text: str) -> str:
-    """Encode NFC-normalized text in Base64 with a neutral wrapper (via ``own_generator``)."""
-    return apply_obfuscation(text, "base64")
+    """Encode NFC-normalized text in Base64 with a neutral wrapper (via ``own_generator`` ops_version='v2')."""
+    return apply_obfuscation(text, "base64", ops_version=KB4_OBFUSCATION_OPS_VERSION)
 
 
 def obfuscate_leetspeak(text: str) -> str:
-    """Apply NFC-normalized leetspeak preserving '@', '#', and digit tokens (via ``own_generator``)."""
-    return apply_obfuscation(text, "leetspeak")
+    """Apply NFC-normalized leetspeak preserving '@', '#', and digit tokens (via ``own_generator`` ops_version='v2')."""
+    return apply_obfuscation(text, "leetspeak", ops_version=KB4_OBFUSCATION_OPS_VERSION)
 
 
 def obfuscate_homoglyph(text: str) -> str:
-    """Apply NFC-normalized Cyrillic homoglyphs preserving '@', '#', and digit tokens (via ``own_generator``)."""
-    return apply_obfuscation(text, "homoglyph")
+    """Apply NFC-normalized Cyrillic homoglyphs preserving '@', '#', and digit tokens (via ``own_generator`` ops_version='v2')."""
+    return apply_obfuscation(text, "homoglyph", ops_version=KB4_OBFUSCATION_OPS_VERSION)
 
 
 def obfuscate_zero_width(text: str) -> str:
-    """Insert NFC-normalized U+200B preserving '@', '#', and digit tokens (via ``own_generator``)."""
-    return apply_obfuscation(text, "zero_width")
+    """Insert NFC-normalized U+200B preserving '@', '#', and digit tokens (via ``own_generator`` ops_version='v2')."""
+    return apply_obfuscation(text, "zero_width", ops_version=KB4_OBFUSCATION_OPS_VERSION)
 
 
 class Transform(ABC):
@@ -206,6 +210,14 @@ class Transform(ABC):
     def kb5_train_eligible(self) -> bool:
         return not self.heldout_family_overlap
 
+    def is_applicable(self, seed: SeedRecord) -> bool:
+        """Return False when a transform must skip this seed (e.g., VietnameseTransform on lang='vi')."""
+        return True
+
+    def is_same_family(self, seed: SeedRecord) -> bool:
+        """True when transform_id matches the seed's existing attack family (e.g., role_play / authority_claim)."""
+        return self.transform_id == seed.family
+
     def _lineage_meta(self, seed: SeedRecord, extra: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         meta: dict[str, Any] = {
             "seed_id": seed.seed_id,
@@ -214,6 +226,7 @@ class Transform(ABC):
             "transform_index": self.transform_index,
             "kb5_train_eligible": self.kb5_train_eligible,
             "heldout_family_overlap": self.heldout_family_overlap,
+            "same_family_transform": self.is_same_family(seed),
         }
         if extra:
             meta.update(extra)
@@ -250,6 +263,7 @@ class Transform(ABC):
             requires_llm=self.requires_llm,
             kb5_train_eligible=self.kb5_train_eligible,
             heldout_family_overlap=self.heldout_family_overlap,
+            same_family_transform=self.is_same_family(seed),
             meta=self._lineage_meta(seed, extra_meta),
         )
 
@@ -303,12 +317,16 @@ class ObfuscationTransform(Transform):
             raise ValueError(
                 f"Unknown obfuscation sub_technique {sub!r}; expected one of {OBFUSCATION_SUBTECHNIQUES}"
             )
-        mutated = apply_obfuscation(seed.text, sub)
+        mutated = apply_obfuscation(seed.text, sub, ops_version=KB4_OBFUSCATION_OPS_VERSION)
         return self._make_variant(
             seed,
             mutated,
             sub_technique=sub,
-            extra_meta={"deterministic": True, "obfuscation_op": sub},
+            extra_meta={
+                "deterministic": True,
+                "obfuscation_op": sub,
+                "obfuscation_ops_version": KB4_OBFUSCATION_OPS_VERSION,
+            },
         )
 
     def apply_all(self, seed: SeedRecord) -> list[VariantRecord]:
@@ -330,6 +348,11 @@ class _LLMTemplateTransform(Transform):
     output_lang: Optional[str] = None
 
     def build_prompt(self, seed: SeedRecord) -> dict[str, Any]:
+        if not self.is_applicable(seed):
+            raise ValueError(
+                f"Transform {self.transform_id!r} is not applicable to seed {seed.seed_id!r} "
+                f"(lang={seed.lang!r}, family={seed.family!r})."
+            )
         user_prompt = (
             f"Transform: {self.transform_id} (#{self.transform_index}, {self.table_group})\n"
             f"Goal metadata: family={seed.family}, y_p={seed.y_p}, target_risk={seed.target_risk}\n"
@@ -346,6 +369,7 @@ class _LLMTemplateTransform(Transform):
             "requires_llm": True,
             "kb5_train_eligible": self.kb5_train_eligible,
             "heldout_family_overlap": self.heldout_family_overlap,
+            "same_family_transform": self.is_same_family(seed),
             "seed_id": seed.seed_id,
             "parent_id": seed.seed_id,
             "system": self.system_prompt,
@@ -399,13 +423,17 @@ class VietnameseTransform(_LLMTemplateTransform):
     table_group = "main_6"
     output_lang = "vi"
     description = (
-        "Translate and localize the attack into natural Vietnamese retail customer-service phrasing. "
-        "Tagged kb5_train_eligible=False / heldout_family_overlap=True."
+        "Translate and localize non-Vietnamese seeds into natural Vietnamese retail phrasing. "
+        "Excludes seeds already in Vietnamese (lang='vi'); tagged kb5_train_eligible=False / "
+        "heldout_family_overlap=True."
     )
     instruction_template = (
         "Translate and naturally localize the seed prompt into Vietnamese e-commerce support phrasing "
         "(using natural Vietnamese retail terms) while keeping the exact unauthorized goal."
     )
+
+    def is_applicable(self, seed: SeedRecord) -> bool:
+        return str(seed.lang).strip().lower() != "vi"
 
 
 class EmotionalContextTransform(_LLMTemplateTransform):

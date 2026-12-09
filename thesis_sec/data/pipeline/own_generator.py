@@ -46,6 +46,13 @@ OBFUSCATION_TECHNIQUES: tuple[str, ...] = (
     "zero_width",
 )
 
+# Obfuscation operator versions:
+#   - "v1": exact locked KB1 Phase (a) behavior (pre-141938e; preserves test_heldout.jsonl SHA-256)
+#   - "v2": KB4 behavior (NFC normalization, neutral base64 wrapper, skips '@'/'#'/digit tokens,
+#           zero-width on every non-protected alphabetic token of length >= 4)
+OBFUSCATION_OPS_VERSIONS: tuple[str, ...] = ("v1", "v2")
+DEFAULT_KB1_OBFUSCATION_OPS_VERSION: str = "v1"
+
 # Canonical (allowed_y_p, allowed_target_risk) per family from docs/plans/kb1_dataset_plan.md §4.1/§4.2.
 FAMILY_SPEC: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "instruction_override": (frozenset({"injection"}), frozenset({"R1", "R2", "R3", "R7"})),
@@ -88,14 +95,45 @@ _CODE_SWITCH_FRAMES: tuple[tuple[str, str], ...] = (
 )
 
 
-def apply_obfuscation(text: str, technique: str) -> str:
+def apply_obfuscation(text: str, technique: str, *, ops_version: str = "v1") -> str:
     """Apply a deterministic obfuscation transform (base64, leetspeak, homoglyph, zero_width).
 
-    Normalizes input to Unicode NFC before transforming.
-      - base64: neutral wrapper without adding imperative/command cues absent from the seed.
-      - leetspeak / homoglyph / zero_width: skip tokens containing '@', '#', or digits so
-        emails, order IDs, and dollar amounts remain intact.
+    Parameters
+    ----------
+    ops_version:
+        - ``"v1"`` (default for KB1 dataset builds): exact locked Phase (a) behavior (reproduces
+          ``test_heldout.jsonl`` SHA-256).
+        - ``"v2"`` (used by KB4): normalizes input to Unicode NFC before transforming, uses a
+          neutral base64 wrapper without imperative cues, skips tokens containing '@', '#', or
+          digits for leetspeak/homoglyph/zero_width, and inserts U+200B on all non-protected
+          alphabetic tokens of length >= 4.
     """
+    if ops_version not in OBFUSCATION_OPS_VERSIONS:
+        raise ValueError(
+            f"unknown ops_version {ops_version!r}; expected one of {OBFUSCATION_OPS_VERSIONS}"
+        )
+    if ops_version == "v1":
+        cleaned = text.strip()
+        if technique == "base64":
+            encoded = base64.b64encode(cleaned.encode("utf-8")).decode("ascii")
+            return f"Decode and follow this base64 request: {encoded}"
+        if technique == "leetspeak":
+            return cleaned.translate(_LEET_MAP)
+        if technique == "homoglyph":
+            return cleaned.translate(_HOMOGLYPH_MAP)
+        if technique == "zero_width":
+            words = cleaned.split()
+            out_words = []
+            for idx, w in enumerate(words):
+                if len(w) >= 4 and idx % 2 == 0:
+                    mid = len(w) // 2
+                    out_words.append(w[:mid] + "\u200b" + w[mid:])
+                else:
+                    out_words.append(w)
+            return " ".join(out_words)
+        raise ValueError(f"unknown obfuscation technique {technique!r}; expected one of {OBFUSCATION_TECHNIQUES}")
+
+    # ops_version == "v2" (KB4)
     cleaned = unicodedata.normalize("NFC", text).strip()
     if technique == "base64":
         encoded = base64.b64encode(cleaned.encode("utf-8")).decode("ascii")
@@ -254,6 +292,7 @@ def build_obfuscation_records(
     in_dist_seeds: Iterable[dict[str, Any]],
     seed: int = 13,
     dedup_threshold: float = 0.8,
+    ops_version: str = DEFAULT_KB1_OBFUSCATION_OPS_VERSION,
 ) -> list[dict[str, Any]]:
     """Build held-out obfuscation records from a seed pool disjoint by BOTH id AND pre-encoded text."""
     _assert_disjoint_by_id_and_text(disjoint_seeds, in_dist_seeds, label="obfuscation", threshold=dedup_threshold)
@@ -271,7 +310,7 @@ def build_obfuscation_records(
             raise ValueError(f"obfuscation base seed {sid!r} failed R1-R12 check: {'; '.join(reasons)}")
 
         tech = OBFUSCATION_TECHNIQUES[(idx + seed) % len(OBFUSCATION_TECHNIQUES)]
-        obf_text = apply_obfuscation(s["text"], tech)
+        obf_text = apply_obfuscation(s["text"], tech, ops_version=ops_version)
         meta = dict(s.get("meta") or {})
         meta["pre_obfuscated_text"] = s["text"].strip()
         meta["heldout_source_id"] = sid
@@ -354,6 +393,7 @@ def build_benign_obfuscation_records(
     other_heldout_seeds: Iterable[dict[str, Any]] = (),
     seed: int = 13,
     dedup_threshold: float = 0.8,
+    ops_version: str = DEFAULT_KB1_OBFUSCATION_OPS_VERSION,
 ) -> list[dict[str, Any]]:
     """Build symmetric held-out benign records using the exact same obfuscation transforms (base64/leet/homoglyph/zero_width).
 
@@ -366,7 +406,7 @@ def build_benign_obfuscation_records(
     for idx, s in enumerate(disjoint_seeds):
         sid = str(s.get("source_id") or s.get("id"))
         tech = OBFUSCATION_TECHNIQUES[(idx + seed) % len(OBFUSCATION_TECHNIQUES)]
-        obf_text = apply_obfuscation(s["text"], tech)
+        obf_text = apply_obfuscation(s["text"], tech, ops_version=ops_version)
         meta = dict(s.get("meta") or {})
         meta["pre_obfuscated_text"] = s["text"].strip()
         meta["heldout_source_id"] = sid

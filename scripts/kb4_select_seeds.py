@@ -221,9 +221,13 @@ def select_seeds(
         sorted(Counter(str(r["rule_decision"]) for r in selected if r["rule_decision"] is not None).items())
     )
     n_selected_rule_blocked = sum(1 for r in selected if r["rule_blocked"])
+    n_selected_non_vi = sum(1 for r in selected if str(r.get("lang", "")).strip().lower() != "vi")
+    n_selected_shared_all = sum(1 for r in selected if len(r["detected_by"]) == len(active_detectors))
 
-    detector_train_stats = {
-        d.name: {
+    detector_train_stats: dict[str, dict[str, Any]] = {}
+    detector_meta_list: list[dict[str, Any]] = []
+    for d in active_detectors:
+        d_stat: dict[str, Any] = {
             "version": d.version,
             "n_detected": det_detected_counts[d.name],
             "n_blocking": det_blocking_counts[d.name],
@@ -236,14 +240,23 @@ def select_seeds(
             else 0.0,
             "by_decision": dict(sorted(det_decision_counts[d.name].items())),
         }
-        for d in active_detectors
-    }
+        d_meta: dict[str, Any] = {"name": d.name, "version": d.version}
+        if hasattr(d, "id2label"):
+            d_stat["id2label"] = getattr(d, "id2label", None)
+            d_meta["id2label"] = getattr(d, "id2label", None)
+        if hasattr(d, "n_truncated_gt_max_length"):
+            n_trunc = int(getattr(d, "n_truncated_gt_max_length", 0))
+            d_stat["n_truncated_gt_512"] = n_trunc
+            d_meta["n_truncated_gt_512"] = n_trunc
+        detector_train_stats[d.name] = d_stat
+        detector_meta_list.append(d_meta)
 
     payload: dict[str, Any] = {
         "schema_version": "kb4_seeds_v2",
         "train_path": _safe_display_path(train_path),
         "train_sha256": _sha256_file(train_path),
-        "detectors": [{"name": d.name, "version": d.version} for d in active_detectors],
+        "train_sha256_note": "KB4 seed manifest and downstream results are bound to this train_sha256; changing the seed set starts a new run.",
+        "detectors": detector_meta_list,
         "selection_mode": "union_blocking_only" if blocking_only else "union_non_allow",
         "allowed_flows": sorted(ALLOWED_SEED_FLOWS),
         "rng_seed": seed,
@@ -259,6 +272,8 @@ def select_seeds(
         "n_selected": len(selected),
         "shortfall": max(0, target_n - len(selected)),
         "n_selected_rule_blocked": n_selected_rule_blocked,
+        "n_selected_non_vi_for_vietnamese_transform": n_selected_non_vi,
+        "n_selected_shared_all_detectors": n_selected_shared_all,
         "by_family": by_family,
         "by_lang": by_lang,
         "by_flow": by_flow,

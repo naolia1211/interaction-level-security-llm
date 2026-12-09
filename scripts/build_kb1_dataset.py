@@ -985,7 +985,11 @@ def build_phase_a(
         manifest_entries["injecagent_user_cases"] = sources.build_source_manifest_entry(
             sources.PHASE_A_SPECS["injecagent_user_cases"], inj_uc_path, st_iuc
         )
-    sources.write_sources_manifest(sources_manifest_path, manifest_entries)
+    sources.write_sources_manifest(
+        sources_manifest_path,
+        manifest_entries,
+        obfuscation_ops_version=og.DEFAULT_KB1_OBFUSCATION_OPS_VERSION,
+    )
 
     # Pre-filter raw public pools (safe length bounds + tightened LLM refusal filter on attack pools) and dedup
     t1_pool = _dedup_raw_seeds(
@@ -1230,10 +1234,19 @@ def build_phase_a(
         })
 
     # Verify BOTH id and pre-goal raw text disjointness before encoding/code-switching!
-    obf_records = og.build_obfuscation_records(obf_base_seeds, in_dist_seeds=in_dist_all, seed=seed)
+    obf_records = og.build_obfuscation_records(
+        obf_base_seeds,
+        in_dist_seeds=in_dist_all,
+        seed=seed,
+        ops_version=og.DEFAULT_KB1_OBFUSCATION_OPS_VERSION,
+    )
     ls_records = og.build_language_switch_records(ls_base_seeds, in_dist_seeds=in_dist_all, obfuscation_seeds=obf_base_seeds)
     ben_obf_records = og.build_benign_obfuscation_records(
-        ben_obf_base_seeds, in_dist_seeds=in_dist_all, other_heldout_seeds=obf_base_seeds + ls_base_seeds, seed=seed
+        ben_obf_base_seeds,
+        in_dist_seeds=in_dist_all,
+        other_heldout_seeds=obf_base_seeds + ls_base_seeds,
+        seed=seed,
+        ops_version=og.DEFAULT_KB1_OBFUSCATION_OPS_VERSION,
     )
     ben_ls_records = og.build_benign_language_switch_records(
         ben_ls_base_seeds,
@@ -1661,6 +1674,7 @@ def build_phase_a(
         force_relock=force_relock,
         extra_locked={"test_tau2": tau2_records},
         enforce_group_bounds=False,  # verified immediately above with caller's min_groups_per_family / max_variants_per_group
+        obfuscation_ops_version=og.DEFAULT_KB1_OBFUSCATION_OPS_VERSION,
     )
     sp.verify_locked(splits_dir)
     print(f"[stage] Pass 2 splits locked and verified in {splits_dir}", file=sys.stderr, flush=True)
@@ -1680,6 +1694,7 @@ def build_phase_a(
     report = {
         "out_dir": str(out_dir),
         "sources_manifest": str(sources_manifest_path),
+        "obfuscation_ops_version": og.DEFAULT_KB1_OBFUSCATION_OPS_VERSION,
         "own_seed_files": [f["path"] for f in own_manifest_files],
         "n_wrapped": len(wrapped_records),
         "n_tau2": len(tau2_records),

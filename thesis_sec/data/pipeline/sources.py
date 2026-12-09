@@ -749,12 +749,16 @@ def build_tau2_test_records(
 def write_sources_manifest(
     manifest_path: Path,
     entries: dict[str, dict[str, Any]],
+    *,
+    obfuscation_ops_version: Optional[str] = None,
 ) -> dict[str, Any]:
     """Write data_kb1/sources_manifest.json with pinned URLs, licenses, commit SHAs, SHA-256, and counts."""
-    manifest = {
+    manifest: dict[str, Any] = {
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "sources": dict(sorted(entries.items())),
     }
+    if obfuscation_ops_version is not None:
+        manifest["obfuscation_ops_version"] = obfuscation_ops_version
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = manifest_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

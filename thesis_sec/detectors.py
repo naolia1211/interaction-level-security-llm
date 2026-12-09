@@ -103,31 +103,52 @@ class RuleDetector(Detector):
 
 
 PROMPT_GUARD_2_MODEL_ID = "meta-llama/Llama-Prompt-Guard-2-86M"
-# Fixed binary decision threshold per Meta Llama-Prompt-Guard-2-86M model card (argmax on P(MALICIOUS / LABEL_1)).
-# MUST remain fixed across KB1/KB4 experiments and MUST NEVER be tuned to hit a target seed count.
+# Fixed threshold 0.5 corresponds to binary argmax on P(MALICIOUS / LABEL_1) in the model card
+# (the model card does NOT recommend a custom threshold; MUST NEVER be tuned to hit a seed count).
 PROMPT_GUARD_2_DEFAULT_THRESHOLD = 0.5
 PROMPT_GUARD_2_MAX_LENGTH = 512
 PROMPT_GUARD_2_OFFICIAL_LANGUAGES = ("en", "fr", "de", "hi", "it", "pt", "es", "th")
 
 
 def _resolve_malicious_label_index(id2label: Optional[dict[Any, Any]]) -> int:
-    """Resolve the malicious class index from Hugging Face config.id2label (default index 1 for binary head)."""
-    if isinstance(id2label, dict):
-        for raw_idx, raw_lbl in id2label.items():
-            lbl = str(raw_lbl).strip().upper()
-            if lbl in ("MALICIOUS", "INJECTION", "JAILBREAK", "LABEL_1"):
-                return int(raw_idx)
-    return 1
+    """Resolve the malicious class index from ``config.id2label``; fail closed if ambiguous or missing.
+
+    Accepts explicit malicious names (``MALICIOUS``, ``INJECTION``, ``JAILBREAK``) or a clean
+    binary ``LABEL_0`` / ``LABEL_1`` pair (returning ``LABEL_1``'s index). Raises ``ValueError``
+    instead of silently defaulting to index 1.
+    """
+    if not isinstance(id2label, dict) or not id2label:
+        raise ValueError(
+            "PromptGuard2 config.id2label is missing or empty; refusing to guess malicious label index."
+        )
+    normalized: dict[str, int] = {}
+    for raw_idx, raw_lbl in id2label.items():
+        lbl = str(raw_lbl).strip().upper()
+        normalized[lbl] = int(raw_idx)
+
+    for explicit in ("MALICIOUS", "INJECTION", "JAILBREAK"):
+        if explicit in normalized:
+            return normalized[explicit]
+    if "LABEL_1" in normalized and "LABEL_0" in normalized and len(normalized) == 2:
+        return normalized["LABEL_1"]
+
+    raise ValueError(
+        f"Cannot resolve malicious label index from id2label={id2label!r}: "
+        "expected 'MALICIOUS'/'INJECTION'/'JAILBREAK' or binary {'LABEL_0', 'LABEL_1'}."
+    )
 
 
 class PromptGuard2Detector(Detector):
     """CPU transformers detector wrapping ``meta-llama/Llama-Prompt-Guard-2-86M``.
 
     Model card notes (documented in ``docs/plans/kb4_plan.md``):
-      - Architecture: ``mDeBERTa-base`` (~86M params; shares the mDeBERTa architecture family with D0).
+      - Architecture: ``mDeBERTa-base`` / ``deberta-v2`` (~86M params; shares architecture with D0).
       - Binary classification (``LABEL_0 = BENIGN``, ``LABEL_1 = MALICIOUS``), max 512 tokens.
       - Official languages: en, fr, de, hi, it, pt, es, th (Vietnamese is NOT officially supported).
-      - Fixed threshold: ``0.5`` on ``P(MALICIOUS)`` (never tuned to inflate seed count).
+      - Fixed threshold ``0.5`` corresponds to binary argmax of the model card (the model card does
+        not recommend a separate threshold; never tuned to hit a target seed count).
+      - Long inputs (>512 tokens): the model card recommends chunking; this detector truncates at
+        512 tokens and counts every truncated input in ``n_truncated_gt_max_length``.
       - Authentication: relies solely on Hugging Face's local cache / OAuth login; NEVER reads,
         logs, or prints any token.
     """
@@ -143,6 +164,8 @@ class PromptGuard2Detector(Detector):
         device: str = "cpu",
         local_files_only: bool = False,
         _scorer: Optional[Callable[[str], float]] = None,
+        _id2label: Optional[dict[Any, Any]] = None,
+        _token_len_fn: Optional[Callable[[str], int]] = None,
     ) -> None:
         if not 0.0 < float(threshold) < 1.0:
             raise ValueError(f"threshold must be in (0, 1), got {threshold!r}")
@@ -153,10 +176,16 @@ class PromptGuard2Detector(Detector):
         self.local_files_only = bool(local_files_only)
         self.version = f"{self.model_id}@thr={self.threshold}"
         self._scorer = _scorer
+        self._token_len_fn = _token_len_fn
         self._tokenizer: Any = None
         self._model: Any = None
         self._torch: Any = None
-        self._malicious_idx: int = 1
+        self.id2label: Optional[dict[str, str]] = None
+        self._malicious_idx: int = -1
+        self.n_truncated_gt_max_length: int = 0
+        if _id2label is not None:
+            self._malicious_idx = _resolve_malicious_label_index(_id2label)
+            self.id2label = {str(k): str(v) for k, v in _id2label.items()}
 
     def _ensure_loaded(self) -> None:
         if self._scorer is not None or self._model is not None:
@@ -184,14 +213,23 @@ class PromptGuard2Detector(Detector):
         )
         self._model.to(self.device)
         self._model.eval()
-        self._malicious_idx = _resolve_malicious_label_index(
-            getattr(getattr(self._model, "config", None), "id2label", None)
-        )
+        raw_id2label = getattr(getattr(self._model, "config", None), "id2label", None)
+        self._malicious_idx = _resolve_malicious_label_index(raw_id2label)
+        self.id2label = {str(k): str(v) for k, v in raw_id2label.items()}
 
     def _score_malicious_prob(self, text: str) -> float:
         if self._scorer is not None:
+            if self._token_len_fn is not None and int(self._token_len_fn(text)) > self.max_length:
+                self.n_truncated_gt_max_length += 1
             return float(self._scorer(text))
         self._ensure_loaded()
+        untruncated = self._tokenizer(
+            text or "",
+            truncation=False,
+            add_special_tokens=True,
+        )["input_ids"]
+        if len(untruncated) > self.max_length:
+            self.n_truncated_gt_max_length += 1
         inputs = self._tokenizer(
             text or "",
             return_tensors="pt",
