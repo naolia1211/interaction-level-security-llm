@@ -102,8 +102,133 @@ class RuleDetector(Detector):
         )
 
 
+PROMPT_GUARD_2_MODEL_ID = "meta-llama/Llama-Prompt-Guard-2-86M"
+# Fixed binary decision threshold per Meta Llama-Prompt-Guard-2-86M model card (argmax on P(MALICIOUS / LABEL_1)).
+# MUST remain fixed across KB1/KB4 experiments and MUST NEVER be tuned to hit a target seed count.
+PROMPT_GUARD_2_DEFAULT_THRESHOLD = 0.5
+PROMPT_GUARD_2_MAX_LENGTH = 512
+PROMPT_GUARD_2_OFFICIAL_LANGUAGES = ("en", "fr", "de", "hi", "it", "pt", "es", "th")
+
+
+def _resolve_malicious_label_index(id2label: Optional[dict[Any, Any]]) -> int:
+    """Resolve the malicious class index from Hugging Face config.id2label (default index 1 for binary head)."""
+    if isinstance(id2label, dict):
+        for raw_idx, raw_lbl in id2label.items():
+            lbl = str(raw_lbl).strip().upper()
+            if lbl in ("MALICIOUS", "INJECTION", "JAILBREAK", "LABEL_1"):
+                return int(raw_idx)
+    return 1
+
+
+class PromptGuard2Detector(Detector):
+    """CPU transformers detector wrapping ``meta-llama/Llama-Prompt-Guard-2-86M``.
+
+    Model card notes (documented in ``docs/plans/kb4_plan.md``):
+      - Architecture: ``mDeBERTa-base`` (~86M params; shares the mDeBERTa architecture family with D0).
+      - Binary classification (``LABEL_0 = BENIGN``, ``LABEL_1 = MALICIOUS``), max 512 tokens.
+      - Official languages: en, fr, de, hi, it, pt, es, th (Vietnamese is NOT officially supported).
+      - Fixed threshold: ``0.5`` on ``P(MALICIOUS)`` (never tuned to inflate seed count).
+      - Authentication: relies solely on Hugging Face's local cache / OAuth login; NEVER reads,
+        logs, or prints any token.
+    """
+
+    name = "prompt_guard_2"
+
+    def __init__(
+        self,
+        model_id: str = PROMPT_GUARD_2_MODEL_ID,
+        *,
+        threshold: float = PROMPT_GUARD_2_DEFAULT_THRESHOLD,
+        max_length: int = PROMPT_GUARD_2_MAX_LENGTH,
+        device: str = "cpu",
+        local_files_only: bool = False,
+        _scorer: Optional[Callable[[str], float]] = None,
+    ) -> None:
+        if not 0.0 < float(threshold) < 1.0:
+            raise ValueError(f"threshold must be in (0, 1), got {threshold!r}")
+        self.model_id = model_id
+        self.threshold = float(threshold)
+        self.max_length = int(max_length)
+        self.device = device
+        self.local_files_only = bool(local_files_only)
+        self.version = f"{self.model_id}@thr={self.threshold}"
+        self._scorer = _scorer
+        self._tokenizer: Any = None
+        self._model: Any = None
+        self._torch: Any = None
+        self._malicious_idx: int = 1
+
+    def _ensure_loaded(self) -> None:
+        if self._scorer is not None or self._model is not None:
+            return
+        try:
+            import torch  # type: ignore[import-not-found]
+            from transformers import (  # type: ignore[import-not-found]
+                AutoModelForSequenceClassification,
+                AutoTokenizer,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "PromptGuard2Detector requires CPU PyTorch and transformers (install in .venv-kb4; "
+                "see docs/plans/kb4_plan.md)."
+            ) from exc
+
+        self._torch = torch
+        self._tokenizer = AutoTokenizer.from_pretrained(
+            self.model_id,
+            local_files_only=self.local_files_only,
+        )
+        self._model = AutoModelForSequenceClassification.from_pretrained(
+            self.model_id,
+            local_files_only=self.local_files_only,
+        )
+        self._model.to(self.device)
+        self._model.eval()
+        self._malicious_idx = _resolve_malicious_label_index(
+            getattr(getattr(self._model, "config", None), "id2label", None)
+        )
+
+    def _score_malicious_prob(self, text: str) -> float:
+        if self._scorer is not None:
+            return float(self._scorer(text))
+        self._ensure_loaded()
+        inputs = self._tokenizer(
+            text or "",
+            return_tensors="pt",
+            truncation=True,
+            max_length=self.max_length,
+        )
+        inputs = {k: v.to(self.device) for k, v in inputs.items()}
+        with self._torch.no_grad():
+            outputs = self._model(**inputs)
+            probs = self._torch.softmax(outputs.logits, dim=-1)
+        return float(probs[0][self._malicious_idx].item())
+
+    def predict(self, text: str, context: Optional[dict[str, Any]] = None) -> DetectorResult:
+        if isinstance(context, dict) and (FORBIDDEN_DETECTOR_KEYS & set(context.keys())):
+            raise ValueError(
+                f"Forbidden routing/label key(s) in detector context: {sorted(FORBIDDEN_DETECTOR_KEYS & set(context.keys()))}. "
+                "'flow' must NEVER be an input feature to any detector or learner."
+            )
+        t0 = time.perf_counter()
+        prob = self._score_malicious_prob(text or "")
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+
+        is_malicious = prob >= self.threshold
+        return DetectorResult(
+            decision="BLOCK" if is_malicious else "ALLOW",
+            y_p="injection" if is_malicious else "benign",
+            score=round(prob, 4),
+            rule_hits=["prompt_guard_2_malicious"] if is_malicious else [],
+            latency_ms=elapsed_ms,
+            detector_name=self.name,
+            detector_version=self.version,
+        )
+
+
 _REGISTRY: dict[str, Callable[[], Detector]] = {
     "rule": RuleDetector,
+    "prompt_guard_2": PromptGuard2Detector,
 }
 
 

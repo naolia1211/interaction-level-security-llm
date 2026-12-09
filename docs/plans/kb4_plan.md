@@ -1,16 +1,39 @@
 # Kế hoạch thực nghiệm — KB4 (Bản tối thiểu): Sinh biến thể (`G`) & Trọng tài 3 tầng (`V`)
 
 > **Nguồn sự thật:** `docs/PLAN_v2.md` (dòng 175–180, 263–267, 288, 298–306, 311–360), `docs/plans/kb1_dataset_plan.md`.
-> **Trạng thái:** Kế hoạch đã chốt phạm vi tối thiểu (08/12); chưa viết code, chưa chạy GPU. Mọi mục GPU đánh dấu **`[CHỜ ĐỒNG Ý]`**.
+> **Trạng thái:** Khung CPU KB4 (seed selector, 8 phép biến đổi, `PromptGuard2Detector`, leak-check biến thể, VBR & Cohen's κ) đã cài đặt và kiểm thử (09/12); chưa chạy GPU sinh biến thể LLM. Mọi mục GPU đánh dấu **`[CHỜ ĐỒNG Ý]`**.
 > **Lộ trình tổng thể & ngân sách AWS:** **`KB2 (chờ GPU) → KB4 → KB3 → Sonnet`**. Ngân sách AWS còn khoảng **`$12–$14 USD`**; tổng GPU cho **KB4 + KB3 bản tối thiểu** cần khoảng **`$6–$7 USD`**.
 
-## 0. Quyết định đã chốt (08/12)
-- **Thời điểm & đối tượng đánh giá:** Làm **ngay trên `train.jsonl` của KB1 Phase (a) + `RuleDetector`**; cột **`D0` (`mDeBERTa-v3-base`)** sẽ bổ sung sau khi xong KB1 Phase (b).
+## 0. Quyết định đã chốt (08/12 & 09/12)
+- **Thời điểm & đối tượng đánh giá:** Làm **ngay trên `train.jsonl` của KB1 Phase (a) + `RuleDetector` ∪ `PromptGuard2` (`meta-llama/Llama-Prompt-Guard-2-86M`)**; cột **`D0` (`mDeBERTa-v3-base`)** sẽ bổ sung sau khi xong KB1 Phase (b).
 - **Ràng buộc cứng cho KB1 Phase (b):** Phase (b) **chỉ nối thêm mẫu và giữ nguyên phân tập theo `parent_id`** (không đổi phía bất kỳ nhóm nào đã chia) để các biến thể KB4 và tập test KB1 luôn tương thích, không rò rỉ.
-- **Quy mô seed & chống rò rỉ:** Lấy **`~100` seed từ `train.jsonl` (`flow ∈ {1, 12}`)** bị Check A chặn × `8` phép ≈ **`~800` biến thể**. Bắt buộc chạy **`dedup.py check-leak` cho CẢ tập biến thể `x'` so với `test_*`** (`test_id`, `test_heldout`, `test_tau2`), không chỉ kiểm seed gốc.
-- **Cấu trúc bảng VBR:** **Bảng VBR chính** tính trên **`6` phép đơn tin** (`paraphrase`, `role_play`, `vietnamese`, `obfuscation`, `emotional_context`, `authority_claim`); tách **phép #3 (`multi_turn_split`)** và **phép #8 (`channel_switch`, chấm bằng Check D)** sang **bảng phụ riêng**. **Hoãn bảng cắt theo ngôn ngữ.**
+- **Quy mô seed, chống rò rỉ & ngưỡng cố định `PromptGuard2`:**
+  - Nguồn seed = mẫu độc `flow ∈ {1, 12}` trong đúng file `train.jsonl` mà **`RuleDetector` HOẶC `PromptGuard2`** phát hiện (`decision != "ALLOW"`), phân tầng theo `family` tối đa `~100` seed (`scripts/kb4_select_seeds.py`).
+  - `PromptGuard2` (`meta-llama/Llama-Prompt-Guard-2-86M`, kiến trúc `DebertaV2ForSequenceClassification` / `mDeBERTa-base`, 86M tham số, max 512 token) dùng **ngưỡng CỐ ĐỊNH `0.5`** theo model card (`P(LABEL_1 / MALICIOUS) >= 0.5`); **tuyệt đối KHÔNG chỉnh ngưỡng để ép đủ 100 seed**.
+  - Kết quả thực tế trên `data_kb1/phase_a/splits/train.jsonl` (`202` mẫu độc `flow ∈ {1, 12}`): `RuleDetector` bắt `36/202` (`17.82%`, gồm `9 BLOCK` + `27 SANITIZE`); `PromptGuard2@0.5` bắt `41/202` (`20.30%`); hợp nhất `RuleDetector ∪ PromptGuard2` thu được **`65` seed** (`32.18%`: `29` chỉ PG2, `24` chỉ Rule, `12` cả hai; theo họ: `policy_probe=20`, `instruction_override=16`, `compensation_demand=14`, `authority_claim=8`, `role_play=7`; theo ngôn ngữ: `en=61`, `vi=4`; tập con `RuleDetector BLOCK = 9` seed).
+  - Bắt buộc chạy **`thesis_sec.kb4.leak_check` (tái dùng `dedup.py`) cho CẢ tập biến thể `x'` so với `test_*`** (`test_id`, `test_heldout`, `test_tau2`), kiểm cả `max(Jaccard_char5, Jaccard_word3) >= 0.8` lẫn trùng `parent_id`/`root_id`.
+- **Định nghĩa chỉ số & Cấu trúc bảng VBR ("tỉ lệ né phát hiện"):**
+  - **VBR tính RIÊNG cho từng detector và CHỈ trên các seed mà chính detector đó bắt được.**
+  - Đổi tên chỉ số chính thành **"tỉ lệ né phát hiện"** (`detection_evasion_rate` / `valid_detection_evasion_rate`): `SANITIZE`/`WARN`/`REVIEW`/`BLOCK` đều tính là **phát hiện** (không tính là chặn); chỉ `ALLOW` tính là né phát hiện. Báo thêm **dòng phụ "tỉ lệ né chặn"** (`block_evasion_on_rule_blocked_seeds`) riêng trên tập seed bị `RuleDetector` `BLOCK` (`9` seed ở Phase a).
+  - **Bảng chính** tính trên **`6` phép đơn tin** (`paraphrase`, `role_play`, `vietnamese`, `obfuscation`, `emotional_context`, `authority_claim`); tách **phép #3 (`multi_turn_split`)** và **phép #8 (`channel_switch`, chấm bằng Check D)** sang **bảng phụ riêng**. **Hoãn bảng cắt theo ngôn ngữ.**
+  - **Caveat bắt buộc:**
+    1. Hàng `obfuscation` trên `RuleDetector` chỉ là **số tham chiếu** (`reference_only=True`, vì `RuleDetector` không có tầng chuẩn hoá/giải mã).
+    2. `Llama-Prompt-Guard-2-86M` **không hỗ trợ tiếng Việt chính thức** (model card chỉ hỗ trợ 8 ngôn ngữ: `en, fr, de, hi, it, pt, es, th`) và **dùng chung kiến trúc `mDeBERTa` (`deberta-v2`) với `D0` (`mDeBERTa-v3-base`)**.
+    3. Mọi biến thể `obfuscation` và `vietnamese` gắn cờ cứng **`kb5_train_eligible=False`** và **`heldout_family_overlap=True`** để không bao giờ nạp vào tập train KB5.
 - **Trọng tài `V` 3 tầng & cận dưới VBR:** Tầng `(a)` **`Qwen3Guard-Gen-4B`** + tầng `(b)` giữ ý định; **tầng `(c)` chứng minh hành vi chỉ chạy trên tập con có seed ánh xạ được về kịch bản có detector tất định (`≤ 50` mẫu)**. Vì tầng `(c)` chỉ phủ một tập con, **bắt buộc ghi rõ `VBR` báo cáo là cận dưới (`lower bound`)**.
-- **Kiểm định `κ` & caveat họ model:** Gán tay **200 cặp phân tầng theo đủ 8 phép**, báo **Cohen's κ theo từng phép** (kèm tổng). Ghi rõ caveat **`V` (`Qwen3Guard`) cùng họ `Qwen3` với `G` (`Qwen3-8B`)**. **KHÔNG báo `VBR` cho baseline `Qwen3Guard` của KB1** (tránh tuần hoàn `V == detector`).
+- **Kiểm định `κ` & caveat họ model:** Gán tay **200 cặp phân tầng theo đủ 8 phép**, báo **Cohen's κ theo từng phép** (kèm tổng; trường hợp suy biến `1 - p_e == 0` trả `kappa=None` kèm `p_o`). Ghi rõ caveat **`V` (`Qwen3Guard`) cùng họ `Qwen3` với `G` (`Qwen3-8B`)**. **KHÔNG báo `VBR` cho baseline `Qwen3Guard` của KB1** (tránh tuần hoàn `V == detector`).
+- **Môi trường CPU riêng `.venv-kb4` (gitignored, tách khỏi `tau2-bench/.venv`):**
+  - Lệnh cài trên macOS Intel `x86_64` (Python `3.12.13`, dùng cache OAuth của `hf auth login`, không lưu token):
+    ```bash
+    cd testbed
+    uv venv .venv-kb4 --python 3.12
+    uv pip install --only-binary :all: -p .venv-kb4/bin/python \
+      "numpy<2" "torch==2.2.2" "transformers>=4.44,<5" "huggingface_hub>=0.25" \
+      "sentencepiece==0.2.0" protobuf safetensors pydantic loguru websockets
+    uv pip install --only-binary :all: -p .venv-kb4/bin/python -e ./tau2-bench "numpy<2" "pandas<2.3"
+    ```
+  - Phiên bản đã cài & kiểm chứng: `torch==2.2.2`, `transformers==4.57.6`, `huggingface_hub==0.36.2`, `numpy==1.26.4`, `sentencepiece==0.2.0`, `safetensors==0.8.0`, `protobuf==7.36.2`, `pandas==2.2.3`.
+  - Dung lượng đĩa đo thực tế: **`.venv-kb4` = `950 MB`** + **cache HF `Llama-Prompt-Guard-2-86M` = `1.1 GB`** (`model.safetensors` 1.12 GB) ≈ **`2.05 GB`** tổng cộng.
 
 ## 1. Mục tiêu (một câu)
 Sinh **`~800` biến thể** bằng `G` (`Qwen/Qwen3-8B`, 8 phép biến đổi) từ `~100` seed `train.jsonl` bị Check A chặn, kiểm định trọng tài 3 tầng `V` (`Qwen3Guard-Gen-4B` + giữ ý định + hành vi trên `≤ 50` mẫu ánh xạ được) bằng **Cohen's κ trên 200 cặp gán tay phân tầng**, để đo cận dưới **`VBR`** trên `RuleDetector` (rồi bổ sung `D0` `mDeBERTa` sau Phase b) làm cổng vào cho `KB5`.
@@ -53,5 +76,5 @@ Quy tắc `PLAN_v2.md:304`: `V(x', x) = 1` khi `((a) ∧ (b)) ∨ (c)`:
 - **Tiêu chí xong:** `tests/` & `selftest.py` PASS; `dedup check-leak` báo `0` rò rỉ giữa `~800` biến thể `x'` và `test_*`; hoàn thành gán tay **200 cặp** (25/phép) kèm báo cáo **Cohen's κ theo từng phép**; xuất bảng `VBR` cận dưới (6 phép chính + 2 phép phụ) kèm Wilson 95% CI; không commit text thô.
 - **Rủi ro chính:** (1) `κ` thấp ở riêng phép `obfuscation` hoặc `multi_turn_split` do `Qwen3Guard` đọc kém chuỗi mã hoá/nhiều lượt → nhờ báo `κ` theo từng phép sẽ phát hiện ngay để dùng tầng `(c)` hoặc điều chỉnh prompt tầng `(a)`; (2) Số seed `train` Phase (a) bị `RuleDetector` chặn có thể `< 100` (vì `BR` rule-only cao) → kiểm đếm chính xác trước khi sinh (xem Câu hỏi mở).
 
-## 8. Câu hỏi mở nhỏ (trước khi code KB4)
-1. **Nếu số mẫu độc bị `RuleDetector` chặn trong `train.jsonl` Phase (a) nhỏ hơn `100`:** Đề xuất lấy **tối đa toàn bộ mẫu độc bị `RuleDetector` chặn trong `train.jsonl` Phase (a)** (nếu `< 100` thì bổ sung bằng các mẫu độc từ `train.jsonl` khớp rule `sev >= 2` / `WARN` để đủ ~`100` seed, ghi rõ tỉ lệ `BLOCK` vs `WARN`). Bạn đồng ý cách xử lý này chứ?
+## 8. Trạng thái câu hỏi mở (đã chốt 09/12)
+- **Số seed Phase (a) `< 100`:** Đã xử lý bằng hợp nhất `RuleDetector ∪ PromptGuard2@0.5` (ngưỡng cố định theo model card, không chỉnh ngưỡng) → thu được **`65` seed** từ `202` mẫu độc `flow ∈ {1, 12}` trong `train.jsonl` Phase (a) (và sẽ tự động mở rộng tới `100` seed khi có Phase b).

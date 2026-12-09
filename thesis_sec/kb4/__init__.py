@@ -22,6 +22,7 @@ from thesis_sec.kb4.metrics import (
 from thesis_sec.kb4.transforms import (
     ALL_TRANSFORMS,
     AUX_TRANSFORMS,
+    HELDOUT_OVERLAP_TRANSFORMS,
     MAIN_6_TRANSFORMS,
     OBFUSCATION_SUBTECHNIQUES,
     TRANSFORM_REGISTRY,
@@ -42,6 +43,7 @@ from thesis_sec.kb4.transforms import (
 __all__ = [
     "ALL_TRANSFORMS",
     "AUX_TRANSFORMS",
+    "HELDOUT_OVERLAP_TRANSFORMS",
     "MAIN_6_TRANSFORMS",
     "OBFUSCATION_SUBTECHNIQUES",
     "TRANSFORM_REGISTRY",

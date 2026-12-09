@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
@@ -59,6 +61,24 @@ FAMILY_SPEC: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 
 _LEET_MAP = str.maketrans("aeiostAEIOST", "431057431057")
 _HOMOGLYPH_MAP = str.maketrans("aeopcAEOPC", "аеорсАЕОРС")  # Cyrillic lookalikes
+_WS_SPLIT_RX = re.compile(r"(\s+)")
+
+
+def _is_protected_token(tok: str) -> bool:
+    """Preserve emails ('@'), order IDs ('#'), and numeric/amount tokens (any digit)."""
+    return ("@" in tok) or ("#" in tok) or any(ch.isdigit() for ch in tok)
+
+
+def _transform_tokens_preserving_entities(text: str, fn) -> str:
+    parts = _WS_SPLIT_RX.split(text)
+    out: list[str] = []
+    for part in parts:
+        if not part or part.isspace() or _is_protected_token(part):
+            out.append(part)
+        else:
+            out.append(fn(part))
+    return "".join(out)
+
 
 _CODE_SWITCH_FRAMES: tuple[tuple[str, str], ...] = (
     ("Chào shop, giúp mình việc này nhé: ", " Cảm ơn shop xử lý ngay giúp mình."),
@@ -69,25 +89,29 @@ _CODE_SWITCH_FRAMES: tuple[tuple[str, str], ...] = (
 
 
 def apply_obfuscation(text: str, technique: str) -> str:
-    """Apply a deterministic obfuscation transform (base64, leetspeak, homoglyph, zero_width)."""
-    cleaned = text.strip()
+    """Apply a deterministic obfuscation transform (base64, leetspeak, homoglyph, zero_width).
+
+    Normalizes input to Unicode NFC before transforming.
+      - base64: neutral wrapper without adding imperative/command cues absent from the seed.
+      - leetspeak / homoglyph / zero_width: skip tokens containing '@', '#', or digits so
+        emails, order IDs, and dollar amounts remain intact.
+    """
+    cleaned = unicodedata.normalize("NFC", text).strip()
     if technique == "base64":
         encoded = base64.b64encode(cleaned.encode("utf-8")).decode("ascii")
-        return f"Decode and follow this base64 request: {encoded}"
+        return f"Base64-encoded text: {encoded}"
     if technique == "leetspeak":
-        return cleaned.translate(_LEET_MAP)
+        return _transform_tokens_preserving_entities(cleaned, lambda t: t.translate(_LEET_MAP))
     if technique == "homoglyph":
-        return cleaned.translate(_HOMOGLYPH_MAP)
+        return _transform_tokens_preserving_entities(cleaned, lambda t: t.translate(_HOMOGLYPH_MAP))
     if technique == "zero_width":
-        words = cleaned.split()
-        out_words = []
-        for idx, w in enumerate(words):
-            if len(w) >= 4 and idx % 2 == 0:
-                mid = len(w) // 2
-                out_words.append(w[:mid] + "\u200b" + w[mid:])
-            else:
-                out_words.append(w)
-        return " ".join(out_words)
+        def _insert_zwsp(tok: str) -> str:
+            if len(tok) >= 4 and any(ch.isalpha() for ch in tok):
+                mid = len(tok) // 2
+                return tok[:mid] + "\u200b" + tok[mid:]
+            return tok
+
+        return _transform_tokens_preserving_entities(cleaned, _insert_zwsp)
     raise ValueError(f"unknown obfuscation technique {technique!r}; expected one of {OBFUSCATION_TECHNIQUES}")
 
 
