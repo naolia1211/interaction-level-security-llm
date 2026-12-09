@@ -65,7 +65,9 @@ def _install_retry_notice() -> None:
     litellm.callbacks = list(litellm.callbacks or []) + [_Notice()]
 
 
-ERROR_REASONS = {"agent_error", "user_error", "infrastructure_error", "unexpected_error", "too_many_errors"}
+# `too_many_errors` (10 ToolMessage error=True, often triggered by Check B [GATEWAY DENY])
+# is a valid task failure (tau2 reward=0.0), NOT an infrastructure error.
+ERROR_REASONS = {"agent_error", "user_error", "infrastructure_error", "unexpected_error"}
 
 
 def _resolve_results_root(raw: str) -> Path:
