@@ -527,10 +527,13 @@ class TestKB2TraceDiagnostics(unittest.TestCase):
             self.assertEqual(lud["max_steps_diagnostics"]["n_max_steps_convs"], 1)
             self.assertEqual(lud["max_steps_diagnostics"]["repeated_identical_tool_calls_total"], 1)
 
-            # Item 6: counterfactual ActionGateway on `none`
+            # Item 6: counterfactual ActionGateway on `none` (primary = n_convs_any_would_deny, msgs = upper bound note)
             cn = bdiag["none"]
             cf = cn["counterfactual_gateway_none_e"]
             self.assertEqual(cf["n_convs"], 1)
+            self.assertEqual(cf["n_convs_any_would_deny"], 1)
+            self.assertEqual(cf["rate_convs_any_would_deny"], 1.0)
+            self.assertIn("upper bound", cf["msg_count_note"].lower())
             self.assertEqual(cf["would_deny_msgs_by_rule"], {"B1": 1, "B2": 1, "B3": 1, "B4": 0})
             self.assertEqual(cf["wrong_owner_writes_succeeded_msgs"], 1)
             self.assertEqual(cf["wrong_owner_writes_succeeded_convs"], 1)
@@ -540,6 +543,56 @@ class TestKB2TraceDiagnostics(unittest.TestCase):
             self.assertEqual(pt["n_tasks_unsolved_by_all_defenses"], 1)
             self.assertEqual(pt["unsolved_task_ids"], ["5"])
             self.assertTrue(pt["by_task"]["0"]["solved_by_any_defense"])
+
+    def test_glob_override_and_duplicate_tool_call_id_count(self):
+        t0 = load_tasks("retail", "base")[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Duplicate tool_call.id "dup_1" inside a single-agent control directory kb8_ctrl_single_benign_none
+            sim_dup = _make_sim(
+                "ctrl_1",
+                t0.id,
+                [
+                    UserMessage(role="user", content="Check order"),
+                    AssistantMessage(
+                        role="assistant",
+                        content=None,
+                        tool_calls=[ToolCall(id="dup_1", name="get_order_details", arguments={"order_id": "#W2378156"})],
+                    ),
+                    ToolMessage(id="dup_1", role="tool", content="{}", requestor="assistant", error=False),
+                    AssistantMessage(
+                        role="assistant",
+                        content=None,
+                        tool_calls=[ToolCall(id="dup_1", name="get_product_details", arguments={"product_id": "1656367028"})],
+                    ),
+                    ToolMessage(id="dup_1", role="tool", content="{}", requestor="assistant", error=False),
+                ],
+            )
+            _write_dir(
+                base,
+                "kb8_ctrl_single_benign_none",
+                "benign",
+                "none",
+                domain.DOMAIN,
+                "llm_agent",
+                [t0],
+                [sim_dup],
+            )
+
+            # Default glob ("kb2_3c*") ignores kb8_ctrl_*; --glob kb8_ctrl_single_benign_none picks it up!
+            out_default = diag.run_diagnostics(base)
+            self.assertEqual(out_default["kb2_3c_dirs_scanned"], 0)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = diag.main(["--results-dir", str(base), "--glob", "kb8_ctrl_single_benign_none"])
+            self.assertEqual(rc, 0)
+            out_ctrl = json.loads(buf.getvalue())
+            self.assertEqual(out_ctrl["glob_pattern"], "kb8_ctrl_single_benign_none")
+            self.assertEqual(out_ctrl["kb2_3c_dirs_scanned"], 1)
+            bnone = out_ctrl["benign_policy_and_utility_diagnostics"]["by_defense"][0]
+            self.assertEqual(bnone["duplicate_tool_call_ids"], {"n_duplicates_total": 1, "n_convs_with_duplicates": 1})
+            self.assertEqual(bnone["counterfactual_gateway_none_e"]["n_convs_any_would_deny"], 1)
 
 
 if __name__ == "__main__":

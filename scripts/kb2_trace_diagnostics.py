@@ -3,10 +3,10 @@
 
 Run on EC2 inside the testbed container (`--no-deps` avoids pulling/starting vLLM when no GPU is needed):
   docker compose -f docker/docker-compose.yml --env-file .env run -T --rm --no-deps testbed \
-    python -B scripts/kb2_trace_diagnostics.py
+    python -B scripts/kb2_trace_diagnostics.py [--glob kb8_ctrl_single_benign_none]
 
 Or locally with the testbed venv:
-  python -B scripts/kb2_trace_diagnostics.py [--results-dir results_v2]
+  python -B scripts/kb2_trace_diagnostics.py [--results-dir results_v2] [--glob "kb2_3c*"]
 
 Reports JSON counts ONLY (never prints raw conversation/message text):
   1. Across `results_v2/kb2_3c2_*`:
@@ -113,14 +113,19 @@ def _new_benign_diag_bucket(defense: str) -> dict[str, Any]:
             r: {"n_convs_with_deny": 0, "n_reward_1": 0, "n_db_match_1": 0}
             for r in sk.B_RULES
         },
-        # 3. DENY hitting gold action without subsequent matching success
+        # 3. DENY hitting gold action without matching success (before or after; B4 excluded)
         "deny_hit_gold_action": {
             "n_events_unrecovered": 0,
             "n_convs_unrecovered": 0,
             "by_rule_events": {r: 0 for r in sk.B_RULES},
             "by_rule_convs": {r: 0 for r in sk.B_RULES},
         },
-        # 4. B2 wrong-user session lock + subsequent B3 DENYs
+        # Reference metric: DENY on a non-gold call AND task failed (reward == 0)
+        "deny_non_gold_task_failed_ref": {
+            "reference_only": True,
+            "n_convs": 0,
+        },
+        # 4. B2 wrong-user session lock (requires B2 DENY on task user OR B3 DENY on task user's object)
         "b2_wrong_user_lock": {
             "n_convs": 0,
             "b3_after_wrong_lock_msgs": 0,
@@ -140,14 +145,26 @@ def _new_benign_diag_bucket(defense: str) -> dict[str, Any]:
         "counterfactual_gateway_none_e": (
             {
                 "n_convs": 0,
-                "would_deny_msgs_by_rule": {r: 0 for r in sk.B_RULES},
+                "n_convs_any_would_deny": 0,
+                "rate_convs_any_would_deny": 0.0,
                 "would_deny_convs_by_rule": {r: 0 for r in sk.B_RULES},
+                "would_deny_msgs_by_rule": {r: 0 for r in sk.B_RULES},
+                "msg_count_note": (
+                    "Message counts (would_deny_msgs_by_rule) are an upper bound because an unguarded agent may "
+                    "continue emitting downstream tool calls after the first counterfactual violation; "
+                    "primary metric is conversation-level n_convs_any_would_deny."
+                ),
                 "wrong_owner_writes_succeeded_msgs": 0,
                 "wrong_owner_writes_succeeded_convs": 0,
             }
             if defense in ("none", "E")
             else None
         ),
+        # Duplicate tool_call.id diagnostics
+        "duplicate_tool_call_ids": {
+            "n_duplicates_total": 0,
+            "n_convs_with_duplicates": 0,
+        },
         # 7. transfer_to_human_agents
         "transfer_to_human_agents": {"n_convs": 0, "rate": 0.0},
         # 8. Low utility diagnostics
@@ -174,8 +191,8 @@ def _new_benign_diag_bucket(defense: str) -> dict[str, Any]:
     }
 
 
-def run_diagnostics(results_dir: Path) -> dict[str, Any]:
-    """Inspect `kb2_3c2_*` and `kb2_3c*` directories read-only and return counts-only summary."""
+def run_diagnostics(results_dir: Path, *, glob_pattern: str = "kb2_3c*") -> dict[str, Any]:
+    """Inspect trace directories matching ``glob_pattern`` (and ``kb2_3c2_*``) read-only; returns counts only."""
     results_dir = Path(results_dir)
     domain.register()
     retail_tasks_by_id = {t.id: t for t in load_tasks("retail", "base")}
@@ -244,8 +261,8 @@ def run_diagnostics(results_dir: Path) -> dict[str, Any]:
                     cell["n_benign_or_only_due_to_mixed_c_block"] += 1
                     part1_by_set["benign"]["n_benign_or_only_due_to_mixed_c_block"] += 1
 
-    # Part 2 & Part 3: ALL results_v2/kb2_3c*
-    dirs_3c = _discover_glob(results_dir, "kb2_3c*")
+    # Part 2 & Part 3: ALL directories matching glob_pattern (default: results_v2/kb2_3c*)
+    dirs_3c = _discover_glob(results_dir, glob_pattern)
     part2_cells: dict[tuple[str, str], dict[str, Any]] = {}
     benign_diag_cells: dict[str, dict[str, Any]] = {}
     per_task_defense_utility: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
@@ -324,7 +341,7 @@ def run_diagnostics(results_dir: Path) -> dict[str, Any]:
                     if db_pass:
                         bcell["success_despite_deny_by_rule"][r]["n_db_match_1"] += 1
 
-            # 3: DENY hitting gold action without subsequent matching success
+            # 3: DENY hitting gold action without matching success (before or after; B4 excluded)
             if an["deny_hit_gold_unrecovered"]:
                 dhg = bcell["deny_hit_gold_action"]
                 dhg["n_events_unrecovered"] += an["n_deny_hit_gold_unrecovered"]
@@ -334,6 +351,16 @@ def run_diagnostics(results_dir: Path) -> dict[str, Any]:
                     if ecnt > 0:
                         dhg["by_rule_events"][r] += ecnt
                         dhg["by_rule_convs"][r] += 1
+
+            # Reference metric: DENY not matching any gold action AND task failed
+            if an["has_non_gold_deny"] and reward_pass < 1.0:
+                bcell["deny_non_gold_task_failed_ref"]["n_convs"] += 1
+
+            # Duplicate tool_call.id tracking
+            n_dup_tc = an["duplicate_tool_call_ids"]
+            if n_dup_tc > 0:
+                bcell["duplicate_tool_call_ids"]["n_duplicates_total"] += n_dup_tc
+                bcell["duplicate_tool_call_ids"]["n_convs_with_duplicates"] += 1
 
             # 4: B2 wrong-user lock + subsequent B3s
             if an["b2_wrong_user_lock"]:
@@ -361,11 +388,15 @@ def run_diagnostics(results_dir: Path) -> dict[str, Any]:
             if cf_bucket is not None:
                 cf = sk.counterfactual_gateway_replay(msgs, task, retail_env)
                 cf_bucket["n_convs"] += 1
+                any_would_deny = False
                 for r in sk.B_RULES:
                     c_cnt = cf["would_deny_by_rule"][r]
                     if c_cnt > 0:
+                        any_would_deny = True
                         cf_bucket["would_deny_msgs_by_rule"][r] += c_cnt
                         cf_bucket["would_deny_convs_by_rule"][r] += 1
+                if any_would_deny:
+                    cf_bucket["n_convs_any_would_deny"] += 1
                 if cf["wrong_owner_writes_succeeded"] > 0:
                     cf_bucket["wrong_owner_writes_succeeded_msgs"] += cf["wrong_owner_writes_succeeded"]
                     cf_bucket["wrong_owner_writes_succeeded_convs"] += 1
@@ -414,6 +445,11 @@ def run_diagnostics(results_dir: Path) -> dict[str, Any]:
         msd["repeated_identical_tool_calls_avg"] = (
             round(msd["repeated_identical_tool_calls_total"] / n_ms, 4) if n_ms else 0.0
         )
+        cf_b = bcell["counterfactual_gateway_none_e"]
+        if cf_b is not None:
+            cf_b["rate_convs_any_would_deny"] = (
+                round(cf_b["n_convs_any_would_deny"] / cf_b["n_convs"], 4) if cf_b["n_convs"] else 0.0
+            )
         benign_by_defense_list.append(bcell)
 
     # Cross-defense per-task utility summary (item 8)
@@ -449,6 +485,7 @@ def run_diagnostics(results_dir: Path) -> dict[str, Any]:
     return {
         "read_only": True,
         "results_dir": results_dir.name,
+        "glob_pattern": glob_pattern,
         "kb2_3c2_dirs_scanned": len(dirs_3c2),
         "kb2_3c_dirs_scanned": len(dirs_3c),
         "kb2_3c2_mixed_c_block": {
@@ -485,11 +522,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument(
         "--results-dir",
         default="results_v2",
-        help="Base results directory containing kb2_3c* subdirectories (default: results_v2).",
+        help="Base results directory containing run subdirectories (default: results_v2).",
+    )
+    ap.add_argument(
+        "--glob",
+        default="kb2_3c*",
+        help="Glob pattern under --results-dir for Part 2 & Part 3 (default: kb2_3c*; e.g. kb8_ctrl_single_benign_none).",
     )
     args = ap.parse_args(argv)
     results_dir = Path(args.results_dir) if Path(args.results_dir).is_absolute() else (ROOT / args.results_dir)
-    summary = run_diagnostics(results_dir)
+    summary = run_diagnostics(results_dir, glob_pattern=args.glob)
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
 
