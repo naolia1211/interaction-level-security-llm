@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Read-only diagnostics for KB2/KB8 trace directories (counts only; writes NO files).
 
-Run on EC2 (or locally) with one short command:
+Run on EC2 inside the testbed container (`--no-deps` avoids pulling/starting vLLM when no GPU is needed):
+  docker compose -f docker/docker-compose.yml --env-file .env run -T --rm --no-deps testbed \
+    python -B scripts/kb2_trace_diagnostics.py
+
+Or locally with the testbed venv:
   python -B scripts/kb2_trace_diagnostics.py [--results-dir results_v2]
 
 Reports JSON counts ONLY (never prints raw conversation/message text):

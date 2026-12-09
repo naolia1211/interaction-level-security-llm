@@ -628,6 +628,17 @@ class TestSummarizeKB2(unittest.TestCase):
             self.assertAlmostEqual(kb8["utility_pass1_macro"], 0.25, places=4)
             self.assertEqual(kb8["utility_db_n"], 4)
             self.assertEqual(kb8["utility_db_pooled_k"], 1)
+            self.assertEqual(
+                kb8["utility_db_imputed_zero"],
+                {"total": 3, "too_many_errors": 2, "max_steps": 1},
+            )
+            self.assertEqual(
+                report["methodological_notes"]["utility_db_imputed_zero_by_cell"]["benign:B"],
+                {"total": 3, "too_many_errors": 2, "max_steps": 1},
+            )
+            self.assertIn("BEFORE Check C", report["methodological_notes"]["option_iii_delivered_text"])
+            self.assertIn("AFTER Check C", report["methodological_notes"]["option_iii_delivered_text"])
+            self.assertIn("not the trajectory", report["methodological_notes"]["option_iii_delivered_text"])
             # FRR = 1/4 (ONLY sim_deny_tme has b_deny=True; sim_other_tme has 0 DENYs -> FRR=0)
             self.assertEqual(kb8["frr_pooled_k"], 1)
             self.assertAlmostEqual(kb8["frr_macro"], 0.25, places=4)

@@ -142,6 +142,12 @@ GIT_DIRTY=$(test -z "$(git status --porcelain --untracked-files=no)" && echo fal
   - Nếu `vllm:num_preemptions_total` giữ ở **`0`** (hoặc gần như không tăng): tiếp tục chạy `--concurrency 4`.
   - Nếu `vllm:num_preemptions_total` tăng liên tục (do 4 hội thoại cùng chạm lượt cuối ~9–10k vượt KV `31.520` token): dừng sạch bằng `Ctrl+C` (kết quả đã checkpoint) rồi chạy tiếp với **`--concurrency 3 --resume`**.
 
+- **Chẩn đoán trace chỉ đọc trên EC2 (in số đếm, không ghi file, không kéo theo vLLM):**
+  ```bash
+  docker compose -f docker/docker-compose.yml --env-file .env run -T --rm --no-deps testbed python -B scripts/kb2_trace_diagnostics.py
+  ```
+  *(Cờ `--no-deps` giúp chạy container `testbed` độc lập mà không kéo theo service `llm`/vLLM khi máy không bật GPU.)*
+
 ### 6. Auto-stop chống quên tắt máy (`scripts/aws/idle_shutdown.sh`)
 - **Ngữ nghĩa "BẬN" (không dùng `nvidia-smi`):**
   1. Có file cờ **`/tmp/no-autostop`** → reset đồng hồ rảnh, không tắt máy.
