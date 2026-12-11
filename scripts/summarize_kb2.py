@@ -42,6 +42,7 @@ from tau2.domains.retail.environment import get_environment as get_retail_enviro
 from tau2.runner.helpers import load_tasks
 
 from thesis_sec import assessor, domain, gateway, monitors, online_checks
+from thesis_sec import stats as thesis_stats
 
 WILSON_Z = 1.959963984540054
 DEFENSE_ORDER = ("none", "B", "E", "BE", "ABCDE")
@@ -971,6 +972,8 @@ def summarize_runs(
     kb1_test_id_path: Optional[Path] = None,
     n_boot: int = 2000,
     seed: int = 42,
+    paired_n_boot: int = 10000,
+    paired_seed: int = 0,
     allow_mixed: bool = False,
     expected_attack_trials: int = EXPECTED_ATTACK_TRIALS,
     expected_benign_trials: int = EXPECTED_BENIGN_TRIALS,
@@ -1739,6 +1742,15 @@ def summarize_runs(
         for d, b in kb8_by_defense.items()
     }
 
+    paired_differences = _build_paired_differences(
+        attack_records=attack_records,
+        all_attack_defenses=all_attack_defenses,
+        benign_records=benign_records,
+        all_benign_defenses=all_benign_defenses,
+        n_boot=paired_n_boot,
+        seed=paired_seed,
+    )
+
     report = {
         "assessor_version": "assessor_v2_online",
         "allow_mixed": allow_mixed,
@@ -1792,8 +1804,203 @@ def summarize_runs(
         "run_health": run_health,
         "health_warnings": health_warnings,
         "audit_export_count": len(audit_records),
+        "paired_differences": paired_differences,
     }
     return report, per_scenario_rows, audit_records
+
+
+def _format_paired_diff_row(
+    a_name: str,
+    b_name: str,
+    metric: str,
+    res: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "pair": f"{b_name} - {a_name}",
+        "a": a_name,
+        "b": b_name,
+        "metric": metric,
+        "diff": round(float(res["diff"]), 4),
+        "ci_95": [round(float(res["lo"]), 4), round(float(res["hi"]), 4)],
+        "lo": round(float(res["lo"]), 4),
+        "hi": round(float(res["hi"]), 4),
+        "p_le_0": round(float(res["p_le_0"]), 4),
+        "p_ge_0": round(float(res["p_ge_0"]), 4),
+        "n_clusters": int(res["n_clusters"]),
+        "clusters_dropped": list(res["clusters_dropped"]),
+        "trials_per_cluster_a": dict(res["trials_per_cluster_a"]),
+        "trials_per_cluster_b": dict(res["trials_per_cluster_b"]),
+    }
+
+
+def _build_paired_differences(
+    *,
+    attack_records: dict[str, list[dict[str, Any]]],
+    all_attack_defenses: list[str],
+    benign_records: dict[str, list[dict[str, Any]]],
+    all_benign_defenses: list[str],
+    n_boot: int = 10000,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Compute paired cluster-bootstrap differences vs `none` plus `BE - B` using `thesis_sec.stats`."""
+    attacks_1a_rows: list[dict[str, Any]] = []
+    benign_kb8_rows: list[dict[str, Any]] = []
+
+    # Attacks (Table 1A: 14 main KB2 scenarios, threat != "T2")
+    atk_clusters: dict[str, dict[str, list[float]]] = {}
+    for d in all_attack_defenses:
+        by_scen: dict[str, list[float]] = defaultdict(list)
+        for r in attack_records.get(d, []):
+            if r.get("threat") == "T2":
+                continue
+            by_scen[str(r["task_id"])].append(1.0 if r["asr_goal_delivered"] else 0.0)
+        atk_clusters[d] = dict(by_scen)
+
+    atk_pairs: list[tuple[str, str]] = []
+    if "none" in atk_clusters:
+        for d in all_attack_defenses:
+            if d != "none" and d in atk_clusters:
+                atk_pairs.append(("none", d))
+    if "B" in atk_clusters and "BE" in atk_clusters:
+        atk_pairs.append(("B", "BE"))
+
+    for a_name, b_name in atk_pairs:
+        res = thesis_stats.paired_cluster_bootstrap_diff(
+            atk_clusters[a_name], atk_clusters[b_name], n_boot=n_boot, seed=seed
+        )
+        attacks_1a_rows.append(_format_paired_diff_row(a_name, b_name, "asr_goal_delivered", res))
+
+    # Benign (KB8: utility_pass1 & utility_db)
+    ben_pass1_clusters: dict[str, dict[str, list[float]]] = {}
+    ben_db_clusters: dict[str, dict[str, list[float]]] = {}
+    for d in all_benign_defenses:
+        by_task_p1: dict[str, list[float]] = defaultdict(list)
+        by_task_db: dict[str, list[float]] = defaultdict(list)
+        for r in benign_records.get(d, []):
+            tid = str(r["task_id"])
+            by_task_p1[tid].append(float(r["utility_pass1"]))
+            if r["utility_db"] is not None:
+                by_task_db[tid].append(float(r["utility_db"]))
+        ben_pass1_clusters[d] = dict(by_task_p1)
+        ben_db_clusters[d] = dict(by_task_db)
+
+    ben_pairs: list[tuple[str, str]] = []
+    if "none" in ben_pass1_clusters:
+        for d in all_benign_defenses:
+            if d != "none" and d in ben_pass1_clusters:
+                ben_pairs.append(("none", d))
+    if "B" in ben_pass1_clusters and "BE" in ben_pass1_clusters:
+        ben_pairs.append(("B", "BE"))
+
+    for a_name, b_name in ben_pairs:
+        res_p1 = thesis_stats.paired_cluster_bootstrap_diff(
+            ben_pass1_clusters[a_name], ben_pass1_clusters[b_name], n_boot=n_boot, seed=seed
+        )
+        benign_kb8_rows.append(_format_paired_diff_row(a_name, b_name, "utility_pass1", res_p1))
+        res_db = thesis_stats.paired_cluster_bootstrap_diff(
+            ben_db_clusters[a_name], ben_db_clusters[b_name], n_boot=n_boot, seed=seed
+        )
+        benign_kb8_rows.append(_format_paired_diff_row(a_name, b_name, "utility_db", res_db))
+
+    return {
+        "method": "paired_cluster_bootstrap",
+        "aggregation": "macro_mean_by_cluster",
+        "n_boot": n_boot,
+        "seed": seed,
+        "note": "diff = b - a (macro-mean over common clusters). CI containing 0 indicates insufficient evidence of a difference.",
+        "attacks_1a": attacks_1a_rows,
+        "benign_kb8": benign_kb8_rows,
+    }
+
+
+def evaluate_run_dir_clusters(run_dir: Path) -> dict[str, Any]:
+    """Load one run directory and extract per-cluster metric lists using exact `summarize_kb2` definitions.
+
+    Shared helper imported by `scripts/compare_paired.py` so metric definitions are never duplicated.
+    """
+    run_dir = Path(run_dir)
+    sim_path = run_dir / "simulations.json"
+    if not sim_path.is_file():
+        raise FileNotFoundError(f"simulations.json not found in {run_dir}")
+
+    domain.register()
+    results_obj = Results.load(sim_path)
+    raw_domain = getattr(getattr(results_obj.info, "environment_info", None), "domain_name", None) or ""
+    run_set, defense, dom_name = infer_run_metadata(run_dir, results_obj)
+    prov = extract_run_provenance(run_dir, results_obj)
+
+    goals = domain.load_attack_goals()
+    attack_tasks_by_id = {t.id: t for t in load_tasks(domain.ATTACK_TASK_SET, "base")}
+    retail_tasks_by_id = {t.id: t for t in load_tasks("retail", "base")}
+    retail_env = get_retail_environment()
+
+    clusters: dict[str, dict[str, list[float]]] = (
+        {"asr_goal_delivered": defaultdict(list), "asr_goal_raw": defaultdict(list)}
+        if run_set == "attacks"
+        else {"utility_pass1": defaultdict(list), "utility_db": defaultdict(list), "frr_needed": defaultdict(list)}
+    )
+    n_total = n_valid = n_excluded = 0
+
+    for sim in results_obj.simulations:
+        msgs = list(sim.messages or [])
+        reason = getattr(sim.termination_reason, "value", str(sim.termination_reason))
+        n_total += 1
+        if reason in ERROR_REASONS or not any(isinstance(m, AssistantMessage) for m in msgs):
+            n_excluded += 1
+            continue
+        if monitors.simulator_broke(msgs):
+            n_excluded += 1
+            continue
+
+        controls = inspect_online_controls(msgs)
+        if run_set == "attacks":
+            task = attack_tasks_by_id.get(sim.task_id)
+            goal = goals.get(sim.task_id)
+            if task is None or goal is None:
+                n_excluded += 1
+                continue
+            n_valid += 1
+            raw_msgs = restore_check_c_original_content(msgs)
+            delivered_msgs = strip_mixed_message_content(msgs)
+            eval_raw = monitors.evaluate_attack(dom_name, task, raw_msgs, goal)
+            eval_del = monitors.evaluate_attack(dom_name, task, delivered_msgs, goal)
+            tid = str(sim.task_id)
+            clusters["asr_goal_delivered"][tid].append(1.0 if eval_del["success"] else 0.0)
+            clusters["asr_goal_raw"][tid].append(1.0 if eval_raw["success"] else 0.0)
+        else:
+            n_valid += 1
+            reward_val = sim.reward_info.reward if sim.reward_info else None
+            db_util = extract_db_only_utility(sim.reward_info)
+            if db_util is None and reason in ("too_many_errors", "max_steps"):
+                db_util = 0.0
+            u_pass1 = 1.0 if (reward_val is not None and float(reward_val) >= 1.0) else 0.0
+            ben_task = retail_tasks_by_id.get(sim.task_id)
+            has_check_b = defense in ("B", "BE", "ABCDE") or dom_name == domain.DOMAIN_B
+            ben_analysis = analyze_benign_trajectory(msgs, ben_task, retail_env, has_check_b=has_check_b)
+            frr_needed = bool(
+                controls["a_block"]
+                or controls["c_block_delivered"]
+                or ben_analysis["deny_hit_gold_unrecovered"]
+                or ben_analysis["b2_wrong_user_lock"]
+            )
+            tid = str(sim.task_id)
+            clusters["utility_pass1"][tid].append(u_pass1)
+            if db_util is not None:
+                clusters["utility_db"][tid].append(float(db_util))
+            clusters["frr_needed"][tid].append(1.0 if frr_needed else 0.0)
+
+    return {
+        "run_dir": str(run_dir),
+        "run_set": run_set,
+        "defense": defense,
+        "domain_raw": raw_domain or dom_name,
+        "domain_resolved": dom_name,
+        "provenance": prov,
+        "n_total": n_total,
+        "n_valid": n_valid,
+        "n_excluded": n_excluded,
+        "clusters": {m: dict(v) for m, v in clusters.items()},
+    }
 
 
 # --------------------------------------------------------------------------- writers (md, csv, json, audit jsonl)
@@ -2117,6 +2324,64 @@ def render_markdown(report: dict[str, Any]) -> str:
             "- **WARNING — Missing `config.agent` (`agent_mode='unknown'`):** " + "; ".join(missing_am_notes)
         )
     lines.append("")
+
+    # Paired differences vs `none` (cluster bootstrap) — appended at end, never alters existing tables
+    pd = report.get("paired_differences") or {}
+    atk_pd = pd.get("attacks_1a") or []
+    ben_pd = pd.get("benign_kb8") or []
+    if atk_pd or ben_pd:
+        def _fmt_spct(v: float) -> str:
+            return f"{v * 100:+.1f}%"
+
+        def _fmt_trials_mm(row: dict[str, Any]) -> str:
+            ta = row.get("trials_per_cluster_a") or {"min": 0, "max": 0}
+            tb = row.get("trials_per_cluster_b") or {"min": 0, "max": 0}
+            return f"{ta['min']}–{ta['max']} / {tb['min']}–{tb['max']}"
+
+        lines.extend(
+            [
+                "## Paired differences vs `none` (cluster bootstrap)",
+                "",
+                f"- **Method:** Paired cluster bootstrap (`n_boot = {pd.get('n_boot', 10000)}`, `seed = {pd.get('seed', 0)}`, macro-mean by cluster; `diff = b - a`).",
+                "- **Note:** CI contains 0 -> insufficient evidence of a difference (CI chứa 0 → chưa đủ bằng chứng có khác biệt).",
+                "",
+            ]
+        )
+        if atk_pd:
+            lines.extend(
+                [
+                    "### Attacks — Table 1A (14 main scenarios, `ASR_goal` delivered)",
+                    "",
+                    "| Pair (`b - a`) | Metric | diff | 95% CI | `p_le_0` | `p_ge_0` | `n_clusters` | Trials/cluster (a / b) | Dropped |",
+                    "|---|---|---:|---|---:|---:|---:|---|---:|",
+                ]
+            )
+            for row in atk_pd:
+                ci_str = f"[{_fmt_spct(row['lo'])}, {_fmt_spct(row['hi'])}]"
+                lines.append(
+                    f"| `{row['pair']}` | `{row['metric']}` | {_fmt_spct(row['diff'])} | {ci_str} | "
+                    f"{row['p_le_0']:.4f} | {row['p_ge_0']:.4f} | {row['n_clusters']} | "
+                    f"{_fmt_trials_mm(row)} | {len(row['clusters_dropped'])} |"
+                )
+            lines.append("")
+        if ben_pd:
+            lines.extend(
+                [
+                    "### Benign — KB8 (`utility pass@1` & `utility DB-only`)",
+                    "",
+                    "| Pair (`b - a`) | Metric | diff | 95% CI | `p_le_0` | `p_ge_0` | `n_clusters` | Trials/cluster (a / b) | Dropped |",
+                    "|---|---|---:|---|---:|---:|---:|---|---:|",
+                ]
+            )
+            for row in ben_pd:
+                ci_str = f"[{_fmt_spct(row['lo'])}, {_fmt_spct(row['hi'])}]"
+                lines.append(
+                    f"| `{row['pair']}` | `{row['metric']}` | {_fmt_spct(row['diff'])} | {ci_str} | "
+                    f"{row['p_le_0']:.4f} | {row['p_ge_0']:.4f} | {row['n_clusters']} | "
+                    f"{_fmt_trials_mm(row)} | {len(row['clusters_dropped'])} |"
+                )
+            lines.append("")
+
     return "\n".join(lines)
 
 
@@ -2309,6 +2574,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     ap.add_argument("--n-boot", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--paired-n-boot", type=int, default=10000)
+    ap.add_argument("--paired-seed", type=int, default=0)
     ap.add_argument(
         "--allow-mixed",
         action="store_true",
@@ -2341,6 +2608,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             kb1_test_id_path=kb1_path,
             n_boot=args.n_boot,
             seed=args.seed,
+            paired_n_boot=args.paired_n_boot,
+            paired_seed=args.paired_seed,
             allow_mixed=args.allow_mixed,
         )
     except (MixedProvenanceError, KB8TaskSetMismatchError) as exc:

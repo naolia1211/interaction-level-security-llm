@@ -337,3 +337,12 @@ Mọi lượt có `status ∈ {"error", "simulator_left_role"}` bị loại kh�
 - **KB3 đầy đủ:** thêm `T2-04..06`, dựng Qdrant + `T4-01..03` (signed policy), `T5-01` + **summary check** (luồng 11 để chặn `T2-03`), và chạy attacker hộp đen mạnh **`Claude Sonnet 5.5`**.
 - **Chạy đối chứng `Claude Haiku 5.5`** (`10` lượt/ô) — chờ chốt với giảng viên hướng dẫn (`PLAN_v2.md:505`).
 - **KB4–KB7:** SFT `G` (bật lại `--enable-lora`/`--max-loras`), trọng tài `Qwen3Guard-Gen-4B` (`judge` service `V`) + đo Cohen's κ trên 200 cặp, huấn luyện đối kháng GAN 5 vòng (`KB5`), incremental learning + đầu độc vòng học `T6` (`KB6–KB7`).
+
+---
+
+## 7. Ghi chú provenance thủ công (Các lần chạy `--resume` trên EC2)
+
+Metadata do `tau2-bench` (`simulations.json` `Info` không có trường `max_concurrency`) và `scripts/run_baseline.py` (`evaluation.json` ghi đè một lần duy nhất lúc kết thúc với tham số CLI của lệnh cuối) **không lưu lịch sử các lần `--resume`** (đã xác minh ở Commit N2). Do đó, các thay đổi `concurrency` giữa các lần chạy được ghi nhận thủ công tại đây:
+
+- **`attacks` / `none` (`results_v2/kb2_3c1_attacks_none`):** bắt đầu chạy ở `--concurrency 4`, sau đó `--resume` ở `--concurrency 3`. Bảng Run Provenance tự động chỉ hiển thị `3` vì `evaluation.json` chỉ giữ tham số của lệnh cuối cùng.
+- **`benign` / `none` (`results_v2/kb2_3c1_benign_none`):** `22` hội thoại đầu tiên chạy ở `--concurrency 4` (phần còn lại `--resume` với cấu hình cuối ghi trong `evaluation.json`).
