@@ -4,6 +4,10 @@ Thesis testbed for assessing security **per interaction** in an LLM-based custom
 (returns and refunds), built on the τ²-bench retail domain. The upstream benchmark is used as the
 evaluation environment only; the attack scenarios, monitors and defenses are the thesis's own code.
 
+**New to the code?** Start with the reading guide [`docs/CODE_GUIDE.md`](docs/CODE_GUIDE.md) (in Vietnamese):
+architecture, where each check lives, how one conversation flows through the code, metrics, and how to
+reproduce the pilot without a GPU or API key.
+
 ## What is implemented
 
 | Part | File | Architecture element |
