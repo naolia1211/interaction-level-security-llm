@@ -32,7 +32,11 @@ from thesis_sec import stats as thesis_stats  # noqa: E402
 
 
 class RunCompatibilityError(ValueError):
-    """Raised when two runs cannot be paired (set, domain, agent_model, or user_model mismatch)."""
+    """Raised when two runs cannot be paired (set, domain, agent_model, or user_model mismatch).
+
+    A `judge_model` mismatch is not fatal: judge-free metrics are still compared and `utility_pass1`
+    is skipped (reported in `skipped_metrics`).
+    """
 
 
 def _base_domain(raw_domain: str) -> str:
@@ -87,11 +91,20 @@ def compare_run_dirs(
         )
 
     run_set = info_a["run_set"]
-    metric_names = (
+    metric_names: tuple[str, ...] = (
         ("asr_goal_delivered", "asr_goal_raw")
         if run_set == "attacks"
         else ("utility_pass1", "utility_db", "frr_needed")
     )
+    # `utility_pass1` = tau2 reward, which includes the LLM judge's NL assertions: comparing it across
+    # different judges is invalid. ASR goal detectors, utility DB-only and FRR_needed are judge-free.
+    skipped_metrics: dict[str, str] = {}
+    judge_differs = pa["judge_model"] != pb["judge_model"]
+    if judge_differs and "utility_pass1" in metric_names:
+        metric_names = tuple(m for m in metric_names if m != "utility_pass1")
+        skipped_metrics["utility_pass1"] = (
+            f"judge_model mismatch ({pa['judge_model']} vs {pb['judge_model']}); pass@1 depends on the LLM judge"
+        )
 
     metrics_out: dict[str, Any] = {}
     for m in metric_names:
@@ -119,6 +132,9 @@ def compare_run_dirs(
             "hi": round(float(res["hi"]), 4),
             "p_le_0": round(float(res["p_le_0"]), 4),
             "p_ge_0": round(float(res["p_ge_0"]), 4),
+            "p_signflip": round(float(res["p_signflip"]), 4),
+            "signflip_method": res["signflip_method"],
+            "n_nonzero_clusters": int(res["n_nonzero_clusters"]),
             "n_clusters": int(res["n_clusters"]),
             "clusters_dropped": list(res["clusters_dropped"]),
             "clusters_only_in_a": list(res["clusters_only_in_a"]),
@@ -128,6 +144,13 @@ def compare_run_dirs(
             "ci_contains_zero": bool(res["lo"] <= 0.0 <= res["hi"]),
         }
 
+    # Holm across the metrics reported for this pair (one family per comparison).
+    metric_keys = list(metrics_out.keys())
+    adj = thesis_stats.holm_adjust([metrics_out[k]["p_signflip"] for k in metric_keys])
+    for k, p_adj in zip(metric_keys, adj):
+        metrics_out[k]["p_holm"] = round(float(p_adj), 4)
+        metrics_out[k]["evidence_of_difference"] = bool(p_adj < sk.SIGNIFICANCE_ALPHA)
+
     return {
         "comparison": f"{lbl_b} - {lbl_a}",
         "run_set": run_set,
@@ -136,7 +159,16 @@ def compare_run_dirs(
         "aggregation": "macro_mean_by_cluster",
         "n_boot": n_boot,
         "seed": seed,
-        "note": "diff = b - a (macro-mean over common clusters). CI containing 0 indicates insufficient evidence of a difference.",
+        "test": "paired_signflip_two_sided",
+        "multiplicity": "holm_across_reported_metrics",
+        "alpha": sk.SIGNIFICANCE_ALPHA,
+        "note": (
+            "diff = b - a (macro-mean over common clusters). Claim a difference ONLY when p_holm < alpha "
+            "(paired sign-flip test); the percentile-bootstrap CI under-covers with few clusters. "
+            "p_le_0 / p_ge_0 are bootstrap masses, not p-values."
+        ),
+        "judge_model_differs": judge_differs,
+        "skipped_metrics": skipped_metrics,
         "a": {
             "label": lbl_a,
             "run_dir": dir_a.name,

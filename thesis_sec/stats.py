@@ -1,4 +1,5 @@
-"""Deterministic statistical helpers for KB2 / KB8 evaluation (Wilson CI & paired cluster bootstrap).
+"""Deterministic statistical helpers for KB2 / KB8 evaluation (Wilson CI, paired cluster bootstrap,
+paired sign-flip permutation test and Holm adjustment).
 
 Pure Python standard library (zero extra dependencies), strictly deterministic for a given `seed`.
 Cluster aggregation uses macro-averaging across clusters (each cluster contributes its own within-cluster
@@ -61,6 +62,67 @@ def cluster_bootstrap_ci(
     return (point, _percentile(boots, 0.025), _percentile(boots, 0.975))
 
 
+SIGNFLIP_EXACT_MAX_NONZERO = 20
+SIGNFLIP_MC_DRAWS = 200_000
+_SIGNFLIP_TOL = 1e-12
+_SIGNFLIP_TIE_TOL = 1e-9  # absorbs float drift of Gray-code running sums; distinct attainable sums differ far more
+
+
+def paired_signflip_test(diffs: Sequence[float], *, seed: int = 0) -> dict[str, Any]:
+    """Two-sided paired sign-flip (permutation) test of H0: mean cluster difference = 0.
+
+    Under H0 each per-cluster difference is symmetric around 0, so its sign is exchangeable.
+    p = P(|mean of randomly re-signed diffs| >= |observed mean|). Clusters with diff == 0 do not change
+    the statistic under any sign flip, so they are dropped (the ratio is unchanged). Exact enumeration
+    (Gray-code walk over 2^k sign vectors) for k <= SIGNFLIP_EXACT_MAX_NONZERO non-zero clusters,
+    otherwise seeded Monte Carlo with the standard (count + 1) / (draws + 1) correction.
+
+    Unlike the percentile bootstrap, this stays valid with few clusters (14 scenarios / 20 tasks) when
+    only a handful of clusters differ.
+    """
+    nz = [float(d) for d in diffs if abs(float(d)) > _SIGNFLIP_TOL]
+    k = len(nz)
+    if k == 0:
+        return {"p_value": 1.0, "method": "exact", "n_nonzero": 0}
+    obs = abs(sum(nz))
+    thresh = obs - _SIGNFLIP_TIE_TOL * max(1.0, obs)
+    if k <= SIGNFLIP_EXACT_MAX_NONZERO:
+        signs = [1] * k
+        total = sum(nz)
+        count = 1 if abs(total) >= thresh else 0  # identity sign vector
+        n_vec = 1 << k
+        for i in range(1, n_vec):
+            j = (i & -i).bit_length() - 1  # bit flipped between Gray codes i-1 and i
+            total -= 2 * signs[j] * nz[j]
+            signs[j] = -signs[j]
+            if abs(total) >= thresh:
+                count += 1
+        return {"p_value": count / n_vec, "method": "exact", "n_nonzero": k}
+    rng = random.Random(seed)
+    count = 0
+    for _ in range(SIGNFLIP_MC_DRAWS):
+        s = sum(d if rng.random() < 0.5 else -d for d in nz)
+        if abs(s) >= thresh:
+            count += 1
+    return {
+        "p_value": (count + 1) / (SIGNFLIP_MC_DRAWS + 1),
+        "method": f"monte_carlo_{SIGNFLIP_MC_DRAWS}",
+        "n_nonzero": k,
+    }
+
+
+def holm_adjust(p_values: Sequence[float]) -> list[float]:
+    """Holm–Bonferroni step-down adjusted p-values (same order as the input)."""
+    m = len(p_values)
+    order = sorted(range(m), key=lambda i: p_values[i])
+    adjusted = [0.0] * m
+    running = 0.0
+    for rank, i in enumerate(order):
+        running = max(running, min(1.0, (m - rank) * float(p_values[i])))
+        adjusted[i] = running
+    return adjusted
+
+
 def paired_cluster_bootstrap_diff(
     a: Mapping[Any, Sequence[float]],
     b: Mapping[Any, Sequence[float]],
@@ -88,6 +150,9 @@ def paired_cluster_bootstrap_diff(
             "hi": 0.0,
             "p_le_0": 1.0,
             "p_ge_0": 1.0,
+            "p_signflip": 1.0,
+            "signflip_method": "exact",
+            "n_nonzero_clusters": 0,
             "n_clusters": 0,
             "clusters_dropped": dropped,
             "clusters_only_in_a": only_a,
@@ -120,13 +185,19 @@ def paired_cluster_bootstrap_diff(
     boots.sort()
     lo = _percentile(boots, 0.025)
     hi = _percentile(boots, 0.975)
+    sf = paired_signflip_test(cluster_diffs, seed=seed)
 
     return {
         "diff": point_diff,
         "lo": lo,
         "hi": hi,
+        # Bootstrap mass on each side of 0: descriptive only, NOT p-values.
         "p_le_0": p_le_0,
         "p_ge_0": p_ge_0,
+        # Decision statistic: two-sided paired sign-flip (permutation) test on per-cluster differences.
+        "p_signflip": sf["p_value"],
+        "signflip_method": sf["method"],
+        "n_nonzero_clusters": sf["n_nonzero"],
         "n_clusters": m,
         "clusters_dropped": dropped,
         "clusters_only_in_a": only_a,

@@ -70,6 +70,7 @@ def _write_run(
     simulations: list[SimulationRun],
     agent_model: str = "openai/Qwen/Qwen3-8B",
     user_model: str = "openai/Qwen/Qwen3-8B",
+    judge_model: str | None = None,
 ) -> Path:
     rd = base / name
     rd.mkdir(parents=True, exist_ok=True)
@@ -93,7 +94,7 @@ def _write_run(
                 "concurrency": 4,
                 "agent_model": agent_model,
                 "user_model": user_model,
-                "judge_model": agent_model,
+                "judge_model": judge_model or agent_model,
             },
         }
     }
@@ -213,6 +214,16 @@ class TestComparePaired(unittest.TestCase):
 
             self.assertAlmostEqual(data["metrics"]["frr_needed"]["diff"], 0.0, places=4)
 
+            # Decision fields: sign-flip p + Holm across the 3 metrics; 2 clusters can never be significant
+            for metric in ("utility_pass1", "utility_db", "frr_needed"):
+                m = data["metrics"][metric]
+                self.assertIn("p_signflip", m)
+                self.assertIn("p_holm", m)
+                self.assertFalse(m["evidence_of_difference"])
+            self.assertAlmostEqual(data["metrics"]["utility_db"]["p_signflip"], 0.5, places=4)  # 2/2^2
+            self.assertFalse(data["judge_model_differs"])
+            self.assertEqual(data["skipped_metrics"], {})
+
             # CLI --out-json mode
             out_json = base / "paired.json"
             buf2 = io.StringIO()
@@ -222,6 +233,29 @@ class TestComparePaired(unittest.TestCase):
             self.assertTrue(out_json.is_file())
             loaded = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(loaded["run_set"], "benign")
+
+    def test_judge_mismatch_skips_pass1_but_keeps_judge_free_metrics(self):
+        t0 = self.benign_tasks["0"]
+        sim = _make_sim(
+            sim_id="j0",
+            task_id=t0.id,
+            trial=0,
+            reward_info=RewardInfo(reward=1.0, db_check=DBCheck(db_match=True, db_reward=1.0)),
+            messages=[UserMessage(role="user", content="Help"), AssistantMessage(role="assistant", content="Done")],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            common = dict(run_set="benign", defense="none", dom=domain.DOMAIN, tasks=[t0], simulations=[sim])
+            rd_a = _write_run(base, "run_a", agent_impl=domain.TWO_AGENT, agent_mode="mas",
+                              judge_model="judge-A", **common)
+            rd_b = _write_run(base, "run_b", agent_impl=domain.TWO_AGENT, agent_mode="mas",
+                              judge_model="judge-B", **common)
+            res = cp.compare_run_dirs(rd_a, rd_b, n_boot=50, seed=0)
+            self.assertTrue(res["judge_model_differs"])
+            self.assertNotIn("utility_pass1", res["metrics"])
+            self.assertIn("utility_pass1", res["skipped_metrics"])
+            self.assertIn("utility_db", res["metrics"])
+            self.assertIn("frr_needed", res["metrics"])
 
     def test_attacks_comparison_and_compatibility_guards(self):
         t_att = self.attack_tasks["T1-05_false_commitment"]
