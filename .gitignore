@@ -64,3 +64,6 @@ data_kb1/gold_audit/*
 # KB4 seed ID lists, generated variants, and audit worksheets (public repo safety)
 data_kb4/
 **/data_kb4/
+
+# scenario 1 run outputs (local only; they contain request texts)
+results_s1/
