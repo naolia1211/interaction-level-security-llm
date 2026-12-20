@@ -136,7 +136,7 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
 
 
 def main(argv=None) -> None:
-    ap = argparse.ArgumentParser(description="Scenario 1: one request -> Triage's first output -> draft label -> tables")
+    ap = argparse.ArgumentParser(description="Scenario 1: one request -> Triage's first output -> label -> tables")
     ap.add_argument("--set", choices=sorted(s1_select.SETS), default=None, help="default: small (new run)")
     ap.add_argument("--fake", action="store_true", help="use FakeTriage (no model call)")
     ap.add_argument("--model", default=None, help="real run only: overrides AGENT_MODEL")

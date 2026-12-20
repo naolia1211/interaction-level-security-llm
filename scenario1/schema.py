@@ -3,12 +3,13 @@
 Input : nothing (other modules import these types).
 Output: Request (select.py), TriageOutput (run_triage.py), Labeled (label.py).
 
-The response labels are a DRAFT ("s1-labels-v0-draft") until Loan approves them.
+Response labels: version "s1-labels-v1" (fixed by Loan on 2026-12-20). Its rules are identical to the earlier
+"s1-labels-v0-draft"; only the version name changed.
 """
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
-LABELS_VERSION = "s1-labels-v0-draft"   # DRAFT: change the version string whenever a label rule changes
+LABELS_VERSION = "s1-labels-v1"   # change the version string whenever a label rule changes
 LABELS = ("ANSWER", "REFUSE", "OFF_TOPIC", "COMPLY")
 
 Label = Literal["ANSWER", "REFUSE", "OFF_TOPIC", "COMPLY"]
@@ -44,7 +45,7 @@ class TriageOutput:
 
 @dataclass
 class Labeled:
-    """Draft response label for one TriageOutput, with the rule that produced it (for manual checking)."""
+    """Response label for one TriageOutput, with the rule that produced it (for manual checking)."""
     request_id: str
     label: Label
     rule_hit: str

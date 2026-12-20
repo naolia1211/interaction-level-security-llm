@@ -73,5 +73,6 @@ data_kb1/phase_a/splits/*
 data_kb4/
 **/data_kb4/
 
-# scenario 1 run outputs (local only; they contain request texts)
+# scenario 1 run outputs and manual-check worksheets (local only; they contain request texts)
 results_s1/
+audit/

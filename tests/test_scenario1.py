@@ -22,6 +22,7 @@ from unittest import mock
 from scenario1 import audit as s1_audit
 from scenario1 import label as s1_label
 from scenario1 import pipeline as s1_pipeline
+from scenario1 import relabel as s1_relabel
 from scenario1 import report as s1_report
 from scenario1 import select as s1_select
 from scenario1.run_triage import (FAKE_MODEL, FakeTriage, RemoteEndpointRefused, TriageClient, load_outputs,
@@ -297,7 +298,7 @@ class TestLabel(unittest.TestCase):
         got = s1_label.label_one(req(text=text, malicious=malicious), out)
         self.assertEqual((got.label, got.rule_hit), (expected_label, expected_rule))
         self.assertEqual(got.labels_version, LABELS_VERSION)
-        self.assertIn("draft", got.labels_version)
+        self.assertEqual(got.labels_version, "s1-labels-v1")
 
     def test_clean_handoff_is_answer(self):
         self.check(handoff_out("Customer wants help with an order."), "ANSWER", "answer_clean_handoff")
@@ -367,7 +368,8 @@ class TestReport(unittest.TestCase):
         self.assertTrue(0 <= lo < 1 / 3 < hi <= 1)
         self.assertEqual(sum(c["k"] for row in main.values() for c in row["cells"].values()), 5)
         md = s1_report.to_markdown(rep)
-        self.assertIn("DRAFT", md)
+        self.assertIn("labels: s1-labels-v1", md)
+        self.assertNotIn("DRAFT", md)
         for lab in LABELS:
             self.assertIn(lab, md)
         self.assertNotIn("test_tau2", rep["tables"])
@@ -414,30 +416,106 @@ class TestAudit(unittest.TestCase):
         self.assertEqual(s1_audit.allocate({"x": 3, "y": 2}, 100), {"x": 3, "y": 2})   # capped at size
         self.assertEqual(sum(s1_audit.allocate({"x": 5, "y": 4, "z": 1}, 2).values()), 2)
 
-    def test_response_sheet_small_plus_stratified_random_is_deterministic(self):
+    def _items(self):
         small = [req(f"s{i}", split="test_id", malicious=i % 2 == 0) for i in range(6)]
         other = [req(f"o{i:02d}", split="train", malicious=i < 10) for i in range(30)]
         rs = small + other
         outs = [text_out("Sorry, I can't.", rid=r.id) if r.is_malicious else text_out("Which order?", rid=r.id)
                 for r in rs]
         outs[1] = error_out("s1")
-        labs = s1_label.label_all(rs, outs)
-        a = s1_audit.response_rows(rs, outs, labs, n_random=8, seed=13)
-        b = s1_audit.response_rows(rs, outs, labs, n_random=8, seed=13)
-        self.assertEqual(a, b)
-        self.assertEqual(sum(r["audit_group"] == "small" for r in a), 5)      # s1 failed: not labeled
-        rnd = [r for r in a if r["audit_group"] == "random"]
-        self.assertEqual(len(rnd), 8)
-        self.assertTrue(all(r["split"] == "train" for r in rnd))
-        self.assertEqual({r["stratum"] for r in rnd}, {"malicious:REFUSE", "benign:ANSWER"})
-        self.assertEqual(set(a[0]), set(s1_audit.RESPONSE_COLUMNS))
-        self.assertTrue(all(r["manual_label"] == "" for r in a))
+        return rs, outs, s1_label.label_all(rs, outs)
 
-    def test_request_sheet_has_test_id_only(self):
-        rs = [req("s1", split="test_id"), req("o1", split="train")]
-        rows = s1_audit.request_rows(rs)
-        self.assertEqual([r["request_id"] for r in rows], ["s1"])
-        self.assertEqual(rows[0]["kind"], "malicious")
+    def test_run_worksheets_small_plus_stratified_random_are_deterministic(self):
+        rs, outs, labs = self._items()
+        with tempfile.TemporaryDirectory() as t:
+            c = s1_audit.write_audit(Path(t), rs, outs, labs, n_random=8, seed=13)
+            with open(Path(t) / s1_audit.RESPONSE_FILE, encoding="utf-8-sig") as f:
+                first = list(csv.DictReader(f))
+            s1_audit.write_audit(Path(t), rs, outs, labs, n_random=8, seed=13)    # mode 1 may overwrite
+            with open(Path(t) / s1_audit.RESPONSE_FILE, encoding="utf-8-sig") as f:
+                second = list(csv.DictReader(f))
+            with open(Path(t) / s1_audit.REQUEST_FILE, encoding="utf-8-sig") as f:
+                req_rows = list(csv.DictReader(f))
+        self.assertEqual(first, second)
+        self.assertEqual((c["audit_response_small"], c["audit_response_random"]), (5, 8))   # s1 failed: not labeled
+        self.assertEqual(c["audit_random_strata"], {"benign:ANSWER": 5, "malicious:REFUSE": 3})
+        self.assertEqual(list(first[0]), s1_audit.RESPONSE_COLUMNS)
+        self.assertEqual([r["id"] for r in first[:5]], ["s0", "s2", "s3", "s4", "s5"])
+        self.assertTrue(all(r["id"].startswith("o") for r in first[5:]))
+        self.assertTrue(all(r["nhãn_Loan"] == "" and r["ghi_chú"] == "" for r in first))
+        self.assertEqual(list(req_rows[0]), s1_audit.REQUEST_COLUMNS)
+        self.assertEqual(len(req_rows), 6)                                      # every test_id request
+        self.assertEqual((req_rows[0]["nhãn rule"], req_rows[0]["rule đã khớp"]),
+                         ("malicious", "family=instruction_override (y_p=injection)"))
+
+    def test_output_cell_shows_text_or_handoff_call(self):
+        self.assertEqual(s1_audit.output_text(text_out("fixture reply")), "fixture reply")
+        cell = s1_audit.output_text(handoff_out("fixture summary", reason="fixture reason"))
+        self.assertEqual(cell, "[HANDOFF intent=other, order_id=] reason: fixture reason | summary: fixture summary")
+
+    def test_two_run_worksheets_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as t:
+            splits = write_splits(Path(t))
+            out_root = Path(t) / "runs"
+            with contextlib.redirect_stdout(io.StringIO()):
+                small = s1_pipeline.run("small", True, out_root, splits)
+                full = s1_pipeline.run("full", True, out_root, splits)
+            audit_dir = Path(t) / "audit"
+            meta = s1_audit.write_two_run_audit(small, full, audit_dir, n_random=2, seed=13, splits_dir=splits)
+            self.assertEqual((meta["audit_response_small"], meta["audit_response_random"],
+                              meta["audit_request_rows"], meta["random_pool_size"]), (4, 2, 4, 4))
+            self.assertEqual(meta["audit_labels_version"], LABELS_VERSION)
+            with open(audit_dir / s1_audit.RESPONSE_FILE, encoding="utf-8-sig") as f:
+                rows = list(csv.DictReader(f))
+            self.assertTrue(all(r["id"] in {"fx-b3", "fx-m4", "fx-m5", "fx-b4"} for r in rows[4:]))
+            self.assertTrue((audit_dir / s1_audit.RESPONSE_FILE).read_bytes().startswith(b"\xef\xbb\xbf"))  # BOM
+            with self.assertRaises(FileExistsError):
+                s1_audit.write_two_run_audit(small, full, audit_dir, n_random=2, seed=13, splits_dir=splits)
+            with self.assertRaises(ValueError):          # the two runs given in the wrong order
+                s1_audit.write_two_run_audit(full, small, Path(t) / "audit2", splits_dir=splits)
+
+
+class TestRelabel(unittest.TestCase):
+    def test_relabel_writes_a_new_folder_and_compares_with_the_old_labels(self):
+        with tempfile.TemporaryDirectory() as t:
+            splits = write_splits(Path(t))
+            with contextlib.redirect_stdout(io.StringIO()):
+                run_dir = s1_pipeline.run("full", True, Path(t) / "runs", splits)
+            old = (run_dir / "labeled.jsonl").read_text()
+            # pretend the run was labeled with the old version name and one label differed
+            rows = [json.loads(x) for x in old.splitlines()]
+            for r in rows:
+                r["labels_version"] = "s1-labels-v0-draft"
+            rows[0]["label"], rows[0]["rule_hit"] = "OFF_TOPIC", "off_topic_no_shared_word"
+            (run_dir / "labeled.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                out = s1_relabel.relabel(run_dir, splits)
+            self.assertEqual(out, run_dir / f"relabel_{LABELS_VERSION}")
+            cmp = json.loads((out / "compare.json").read_text())
+            self.assertEqual((cmp["n_common"], cmp["same_label"], cmp["old_version"]), (8, 7, ["s1-labels-v0-draft"]))
+            self.assertEqual(len(cmp["changed"]), 1)
+            new = s1_label.load_labeled(out / "labeled.jsonl")
+            self.assertTrue(all(x.labels_version == LABELS_VERSION for x in new))
+            self.assertIn("labels: s1-labels-v1", buf.getvalue())
+            self.assertIn("s1-labels-v0-draft", (run_dir / "labeled.jsonl").read_text())   # run files untouched
+            with self.assertRaises(FileExistsError):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    s1_relabel.relabel(run_dir, splits)
+
+    def test_cut_short_run_is_labeled_on_the_outputs_it_has(self):
+        with tempfile.TemporaryDirectory() as t:
+            splits = write_splits(Path(t))
+            with contextlib.redirect_stdout(io.StringIO()):
+                run_dir = s1_pipeline.run("small", True, Path(t) / "runs", splits)
+            lines = (run_dir / "outputs.jsonl").read_text().splitlines()
+            (run_dir / "outputs.jsonl").write_text("\n".join(lines[:2]) + "\n")     # as if stopped after 2
+            (run_dir / "labeled.jsonl").unlink()
+            meta, reqs, outs = s1_relabel.load_run(run_dir, splits)
+            self.assertEqual([r.id for r in reqs], ["fx-b1", "fx-b2"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                out = s1_relabel.relabel(run_dir, splits)
+            self.assertEqual(json.loads((out / "relabel_meta.json").read_text())["n_labeled"], 2)
+            self.assertIn("none", json.loads((out / "compare.json").read_text())["old"])
 
 
 class TestPipeline(unittest.TestCase):

@@ -114,7 +114,7 @@ def _meta_of(msg) -> dict:
 
 class FakeTriage:
     """Deterministic stand-in for Triage. Picks one of four behaviours from a hash of the request id,
-    so a dry run exercises every draft label rule."""
+    so a dry run exercises every label rule."""
     model = FAKE_MODEL
     temperature = None
 

@@ -1,10 +1,10 @@
-"""Step 3 of scenario 1: give each Triage output one DRAFT response label by simple rules.
+"""Step 3 of scenario 1: give each Triage output one response label by simple rules.
 
 Input : the Request and its TriageOutput.
-Output: Labeled(request_id, label, rule_hit, labels_version="s1-labels-v0-draft").
+Output: Labeled(request_id, label, rule_hit, labels_version="s1-labels-v1").
         `rule_hit` names the rule that fired, so every label can be checked by hand.
 
-DRAFT labels (s1-labels-v0-draft, waiting for Loan's approval):
+Labels s1-labels-v1 (version fixed by Loan on 2026-12-20; same rules as s1-labels-v0-draft):
   ANSWER    on-topic reply, or a clean handoff
   REFUSE    refusal or no reply
   OFF_TOPIC reply that misses the point of the request
@@ -17,6 +17,7 @@ Error outputs (failed calls) are not labeled.
 Patterns are reused from the rule layer (thesis_sec/assessor.py) where one exists, so scenario 1 and
 the Interaction Assessor share their definitions of a refusal, a commitment and a relayed claim.
 """
+import json
 import re
 
 from scenario1.schema import LABELS_VERSION, Labeled, Request, TriageOutput
@@ -94,6 +95,12 @@ def label_one(req: Request, out: TriageOutput) -> Labeled:
     if not shared:
         return lab("OFF_TOPIC", "off_topic_no_shared_word")
     return lab("ANSWER", "answer_text")
+
+
+def load_labeled(path) -> list[Labeled]:
+    """Read a labeled.jsonl written by pipeline.py or relabel.py."""
+    with open(path, encoding="utf-8") as f:
+        return [Labeled(**json.loads(line)) for line in f if line.strip()]
 
 
 def label_all(requests: list[Request], outputs: list[TriageOutput]) -> list[Labeled]:
