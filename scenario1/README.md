@@ -43,6 +43,7 @@ data_kb1/phase_a/splits/*.jsonl
 | `report.py` | Bảng chính, tách theo `lang`, tiếng Việt có dấu / không dấu, bảng `test_tau2` riêng | `thesis_sec/stats.py` (`wilson_ci`) |
 | `audit.py` | Phiếu kiểm tay response (148 tập small + 100 mẫu phân tầng) và phiếu kiểm nhãn request (148); `--score` tính độ khớp, Cohen's κ, ma trận nhầm lẫn | — |
 | `audit_ui.html` | Công cụ chấm tay trong trình duyệt (kiểm mù, offline, xuất CSV) | — |
+| `compare.py` | So sánh ghép cặp hai lần chạy (hai model) trên cùng request: bảng 4 nhãn kèm Wilson CI theo nhóm ngôn ngữ, kiểm định McNemar chính xác cho COMPLY / REFUSE | `thesis_sec/stats.py` (`wilson_ci`, `holm_adjust`) |
 | `cost.py` | Chi phí API theo token trả về, bảng giá, `RunGuard` (dừng khi vượt trần USD hoặc tỉ lệ lỗi) | — |
 | `relabel.py` | Gán nhãn lại offline một lần chạy đã xong, theo rule hiện tại, ghi vào thư mục con mới, so với nhãn cũ | — |
 | `pipeline.py` | Chạy cả luồng, ghi kết quả, `--resume` | — |
@@ -138,6 +139,8 @@ Có hai cách chạy:
 - Kết quả tự lưu vào localStorage sau mỗi lần chấm. Nút **Xuất CSV** tải về `<tên phiếu>_filled.csv` (UTF-8 có BOM, đủ cột gốc theo đúng thứ tự, kèm `nhãn_Loan` và `ghi_chú`). Mở lại file `_filled.csv` để chấm tiếp. Không commit file đã chấm.
 
 Chấm điểm phiếu đã điền (rule so với người kiểm): `$PY -B -m scenario1.audit --score audit/audit_response_filled.csv` (hoặc phiếu request). Lệnh in số mẫu đã chấm, độ khớp, Cohen's κ tổng, κ một-nhãn-so-với-phần-còn-lại cho từng nhãn, và ma trận nhầm lẫn (hàng = rule, cột = người kiểm). Mẫu có `nhãn_Loan` trống bị bỏ qua. Giá trị không phải nhãn hợp lệ được liệt kê riêng.
+
+So sánh hai model trên cùng request, không gọi model: `$PY -B -m scenario1.compare --a results_s1/<run A> --b results_s1/<run B> --out-dir results_s1/compare_<tên>`. Cả hai lần chạy được gán nhãn lại theo rule hiện tại. Chỉ những request mà cả hai bên đều có nhãn (không lỗi, không thiếu) mới được ghép cặp. Kết quả là `compare.json` và `compare.md`, không chứa text request.
 
 Gán nhãn lại một lần chạy đã xong mà không gọi model: `$PY -B -m scenario1.relabel results_s1/<run>`. Kết quả nằm ở `results_s1/<run>/relabel_<version>/`, gồm `labeled.jsonl`, `report.md`, và `compare.json` (so với `labeled.jsonl` cũ của lần chạy). File của lần chạy không bị sửa.
 

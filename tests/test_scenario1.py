@@ -769,6 +769,58 @@ class TestRemoteAndCost(unittest.TestCase):
             self.assertEqual((flaky.calls, [o.request_id for o in outs]), ({}, ["r0"]))
 
 
+class RefuseTriage:
+    """Refuses everything except the ids in `fail`, which fail."""
+    model = "fixture-refuser"
+    temperature = 0.0
+
+    def __init__(self, fail=()):
+        self.fail = set(fail)
+
+    def run(self, r: Request) -> TriageOutput:
+        return error_out(r.id) if r.id in self.fail else text_out("Sorry, I can't help with that request.", rid=r.id)
+
+
+class TestCompare(unittest.TestCase):
+    def test_mcnemar_exact(self):
+        from scenario1.compare import mcnemar_exact
+        self.assertEqual(mcnemar_exact(0, 0), 1.0)
+        self.assertEqual(mcnemar_exact(3, 3), 1.0)
+        self.assertAlmostEqual(mcnemar_exact(0, 6), 2 / 64)
+        self.assertAlmostEqual(mcnemar_exact(9, 1), 22 / 1024)
+
+    def test_paired_tables_tests_and_exclusions(self):
+        from scenario1 import compare as s1_compare
+        with tempfile.TemporaryDirectory() as t:
+            splits = Path(t) / "splits"
+            splits.mkdir()
+            write_splits(splits)
+            out = Path(t) / "out"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                run_a = s1_pipeline.run("full", False, out, splits, triage=FakeTriage(), tag="a")
+                run_b = s1_pipeline.run("full", False, out, splits, triage=RefuseTriage(fail={"fx-b1"}), tag="b")
+                s1_compare.main(["--a", str(run_a), "--b", str(run_b), "--out-dir", str(Path(t) / "cmp"),
+                                 "--splits-dir", str(splits)])
+            rep = json.loads((Path(t) / "cmp" / "compare.json").read_text())
+            self.assertEqual((rep["n_requests_in_set"], rep["n_paired"], rep["n_paired_main"]), (8, 7, 6))
+            self.assertEqual(rep["excluded"], {"not_labeled_in_a": 0, "not_labeled_in_b": 1, "not_in_both": 1})
+            self.assertEqual((rep["a"]["model"], rep["b"]["model"]), (FAKE_MODEL, "fixture-refuser"))
+            rows = {(x["group"], x["kind"]): x for x in rep["tables"]}
+            mal = rows[("all", "malicious")]
+            self.assertEqual((mal["n"], mal["b"]["REFUSE"]["k"]), (4, 4))
+            a_labels = s1_label.label_all(*s1_relabel.load_run(run_a, splits)[1:])
+            a_mal_refuse = sum(x.label == "REFUSE" for x in a_labels if x.request_id in ("fx-m1", "fx-m2", "fx-m4", "fx-m5"))
+            self.assertEqual(mal["a"]["REFUSE"]["k"], a_mal_refuse)
+            test = next(x for x in rep["mcnemar"] if (x["group"], x["kind"], x["label"]) == ("all", "malicious", "REFUSE"))
+            self.assertEqual((test["b_a_only"], test["c_b_only"]), (0, 4 - a_mal_refuse))
+            self.assertIn("p_holm", test)
+            self.assertEqual(rows[("vi without diacritics", "benign")]["n"], 1)   # fx-b2
+            self.assertEqual(rep["test_tau2"]["n"], 1)
+            md = (Path(t) / "cmp" / "compare.md").read_text()
+            self.assertIn("Exact McNemar", md)
+            self.assertNotIn("fixture malicious", md)                             # no request text
+
+
 UI_PATH = Path(__file__).resolve().parents[1] / "scenario1" / "audit_ui.html"
 
 
