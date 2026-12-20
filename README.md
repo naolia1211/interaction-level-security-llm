@@ -46,7 +46,7 @@ Everything belonging to the thesis lives in `thesis_sec/` and `scripts/` and plu
 
 ```
 testbed/
-├── tau2-bench/              # cloned by scripts/setup.sh (git-ignored, pinned 96a3ef92329b)
+├── tau2-bench/              # git submodule, pinned 96a3ef92329b (never edited)
 ├── docs/
 │   ├── PLAN_v2.md           # single source of truth (models, Docker/AWS, KB1–KB8)
 │   └── aws_setup.md         # step-by-step AWS EC2 GPU setup & checklist (Appendix A)
@@ -84,6 +84,24 @@ testbed/
 ```
 
 **KB1 static evaluation (`scripts/run_kb1.py`):** Evaluates any `Detector` (`thesis_sec/detectors.py`, starting with `rule_assessor`) on schema-validated JSONL datasets (`thesis_sec/data/schema/`), outputting BR per family/origin, benign `FRR_block`/`FPR_flag`, latency `p50`/`p95`, and 95% Wilson CIs — e.g. `tau2-bench/.venv/bin/python -B scripts/run_kb1.py --input tests/fixtures/kb1_sample.jsonl --detector rule --out-dir results_v2/kb1_fixture_rule` (smoke fixture only; see `results_v2/kb1_fixture_rule/NOTE.md`).
+
+## Getting the code and data (Cách lấy mã và dữ liệu)
+
+`tau2-bench/` is a git submodule pinned at `96a3ef92329baf908ffe9dfe188cea34e8701d2a`, so clone with submodules:
+
+```bash
+git clone --recurse-submodules https://github.com/naolia1211/interaction-level-security-llm.git testbed
+cd testbed
+git submodule status          # must show 96a3ef92329baf908ffe9dfe188cea34e8701d2a tau2-bench
+# already cloned without --recurse-submodules:
+git submodule update --init
+```
+
+The KB1 phase (a) splits are part of the repository: `data_kb1/phase_a/splits/` holds `train` (618), `val` (88),
+`test_id` (178), `test_heldout` (130) and `test_tau2` (20) as JSONL, 1,034 samples in all, plus `split_manifest.json`.
+Check them with `cd data_kb1/phase_a/splits && shasum -a 256 -c ../../../scenario1/splits.sha256` (five lines `OK`).
+Sources, revisions and licenses: [`DATA_SOURCES.md`](DATA_SOURCES.md). Raw downloads (`data_raw/`) and the other
+build outputs under `data_kb1/` are not published.
 
 ## Setup (one time, macOS)
 

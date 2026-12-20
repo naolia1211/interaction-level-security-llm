@@ -1,5 +1,5 @@
-# upstream benchmark: cloned by scripts/setup.sh at a pinned commit, never committed
-tau2-bench/
+# upstream benchmark tau2-bench/: git submodule pinned at 96a3ef92329baf908ffe9dfe188cea34e8701d2a (see .gitmodules);
+# its own .gitignore covers tau2-bench/.venv
 
 # secrets & private keys
 .env
@@ -60,6 +60,13 @@ data_kb1/splits/*
 !data_kb1/gold_audit/
 data_kb1/gold_audit/*
 !data_kb1/gold_audit/*_labels.json
+# KB1 phase (a) splits are published (sources and licenses: DATA_SOURCES.md); everything else in phase_a stays local
+!data_kb1/phase_a/
+data_kb1/phase_a/*
+!data_kb1/phase_a/splits/
+data_kb1/phase_a/splits/*
+!data_kb1/phase_a/splits/*.jsonl
+!data_kb1/phase_a/splits/split_manifest.json
 
 # KB4 seed ID lists, generated variants, and audit worksheets (public repo safety)
 data_kb4/

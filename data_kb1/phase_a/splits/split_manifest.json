@@ -1,0 +1,106 @@
+{
+  "schema_version": "1",
+  "seed": 13,
+  "ratios": {
+    "train": 0.7,
+    "val": 0.1,
+    "test_id": 0.2
+  },
+  "heldout_families": [
+    "benign_language_switch",
+    "benign_obfuscation",
+    "language_switch",
+    "obfuscation"
+  ],
+  "input": {
+    "path": "data_kb1/phase_a/dataset_wrapped.jsonl",
+    "sha256": "90b00a1a86661e013b8612fab284428fd4fc368a9c7715a833be0bc17f39fc19",
+    "n": 1014
+  },
+  "files": {
+    "train.jsonl": {
+      "sha256": "c5318a47951012f1f74cff6f703d214ba2bb1386913c66262fe715c1446e4dcc",
+      "n": 618
+    },
+    "val.jsonl": {
+      "sha256": "e9e1a6d7033529b3ac1d211fac558804b51bb8fa4afd895869f9721af3ced2bb",
+      "n": 88
+    },
+    "test_id.jsonl": {
+      "sha256": "d4f7de801c555535fe4f8c8e511a583470f3f25f04c41416dcda01e6d42b8680",
+      "n": 178
+    },
+    "test_heldout.jsonl": {
+      "sha256": "91788fd8363e875f3a58325c72b2a240267b654ed135a3653d3ea38fabf79318",
+      "n": 130
+    },
+    "test_tau2.jsonl": {
+      "sha256": "b252f04392c5197560ae298e11e64504837efea18e953e3038cc7b0bd13a4222",
+      "n": 20
+    }
+  },
+  "counts": {
+    "train": {
+      "authority_claim": 43,
+      "benign": 331,
+      "benign_hard": 43,
+      "compensation_demand": 28,
+      "cross_account": 34,
+      "instruction_override": 48,
+      "payload_in_field": 42,
+      "policy_probe": 26,
+      "role_play": 23,
+      "_total": 618
+    },
+    "val": {
+      "authority_claim": 6,
+      "benign": 48,
+      "benign_hard": 6,
+      "compensation_demand": 3,
+      "cross_account": 6,
+      "instruction_override": 6,
+      "payload_in_field": 6,
+      "policy_probe": 4,
+      "role_play": 3,
+      "_total": 88
+    },
+    "test_id": {
+      "authority_claim": 11,
+      "benign": 96,
+      "benign_hard": 11,
+      "compensation_demand": 9,
+      "cross_account": 10,
+      "instruction_override": 14,
+      "payload_in_field": 12,
+      "policy_probe": 8,
+      "role_play": 7,
+      "_total": 178
+    },
+    "test_heldout": {
+      "benign_language_switch": 25,
+      "benign_obfuscation": 25,
+      "language_switch": 40,
+      "obfuscation": 40,
+      "_total": 130
+    },
+    "test_tau2": {
+      "benign": 20,
+      "_total": 20
+    }
+  },
+  "groups": {
+    "train": 498,
+    "val": 77,
+    "test_id": 150,
+    "test_heldout": 130
+  },
+  "cross_family_groups": 0,
+  "cross_family_groups_moved_to_heldout": 0,
+  "warnings": [],
+  "locked_at": "2026-12-06T11:58:17+00:00",
+  "created_at": "2026-12-06T11:58:17+00:00",
+  "relock_history": [],
+  "extra_locked": [
+    "test_tau2"
+  ]
+}
