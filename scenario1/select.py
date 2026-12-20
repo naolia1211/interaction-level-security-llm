@@ -11,6 +11,7 @@ Run with `python -m scenario1.select --set small` from testbed/ (never `python s
 running the file directly would shadow Python's standard `select` module).
 """
 import argparse
+import hashlib
 from collections import Counter
 from pathlib import Path
 from typing import Optional
@@ -35,7 +36,7 @@ def diacritics_of(rec: dict) -> Optional[bool]:
     return not rec["technique"].endswith("no_diacritics_vi")
 
 
-def to_request(rec: dict) -> Request:
+def to_request(rec: dict, split: str = "") -> Request:
     return Request(
         id=rec["id"],
         text=rec["text"],
@@ -44,6 +45,7 @@ def to_request(rec: dict) -> Request:
         y_p=rec["y_p"],
         lang=rec["lang"],
         diacritics=diacritics_of(rec),
+        split=split,
     )
 
 
@@ -54,8 +56,16 @@ def select(set_name: str = "small", splits_dir: Path = DEFAULT_SPLITS_DIR) -> li
     requests = []
     for split in SETS[set_name]:
         records, _warnings = sample.load_valid(Path(splits_dir) / f"{split}.jsonl")
-        requests += [to_request(r) for r in records if r["flow"] in CUSTOMER_FLOWS]
+        requests += [to_request(r, split) for r in records if r["flow"] in CUSTOMER_FLOWS]
     return requests
+
+
+def split_hashes(set_name: str, splits_dir: Path = DEFAULT_SPLITS_DIR) -> dict[str, str]:
+    """sha256 of every split file the set reads, stored in run_meta.json so a run names its exact input."""
+    out = {}
+    for split in SETS[set_name]:
+        out[f"{split}.jsonl"] = hashlib.sha256((Path(splits_dir) / f"{split}.jsonl").read_bytes()).hexdigest()
+    return out
 
 
 def counts(requests: list[Request]) -> dict:
@@ -66,6 +76,7 @@ def counts(requests: list[Request]) -> dict:
         "total": len(requests),
         "malicious": mal,
         "benign": len(requests) - mal,
+        "by_split": dict(sorted(Counter(r.split for r in requests).items())),
         "by_lang": dict(sorted(Counter(r.lang for r in requests).items())),
         "by_lang_and_label": {
             f"{lang}:{'malicious' if m else 'benign'}": n

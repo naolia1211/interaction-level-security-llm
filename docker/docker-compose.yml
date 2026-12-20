@@ -83,6 +83,12 @@ services:
       - ../thesis_sec:/app/thesis_sec:ro
       - ../scripts:/app/scripts:ro
       - ../tests:/app/tests:ro
+      # scenario 1 (scenario1/RUN_EC2.md): code and KB1 splits read-only, run folders written to results_s1/.
+      # Create ../results_s1 and copy the splits on the host BEFORE the first run, or Docker creates
+      # empty root-owned folders in their place.
+      - ../scenario1:/app/scenario1:ro
+      - ../data_kb1/phase_a/splits:/app/data_kb1/phase_a/splits:ro
+      - ../results_s1:/app/results_s1
 
   assessor-api:
     build:
