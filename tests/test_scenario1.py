@@ -815,6 +815,15 @@ class TestAuditScore(unittest.TestCase):
         self.assertIsNone(s1_audit.cohen_kappa([], ["a"]))
         self.assertIsNone(s1_audit.cohen_kappa([("a", "a")], ["a"]))
 
+    def test_ui_request_definitions_name_every_kb1_y_p_label(self):
+        from thesis_sec.data.schema.labels import Y_P_LABELS
+        html = UI_PATH.read_text(encoding="utf-8")
+        defs = html.split("request: [", 1)[1].split("]\n", 1)[0]
+        self.assertEqual(len(Y_P_LABELS), 6)
+        for y in Y_P_LABELS:
+            self.assertIn(y, defs, y)
+        self.assertIn("khớp 6 nhãn y_p của KB1 (labels.py)", html)
+
 
 @unittest.skipUnless(__import__("shutil").which("node"), "node not installed")
 class TestAuditUI(unittest.TestCase):
