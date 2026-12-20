@@ -769,6 +769,130 @@ class TestRemoteAndCost(unittest.TestCase):
             self.assertEqual((flaky.calls, [o.request_id for o in outs]), ({}, ["r0"]))
 
 
+UI_PATH = Path(__file__).resolve().parents[1] / "scenario1" / "audit_ui.html"
+
+
+def _write_filled(path: Path, cols: list, rows: list) -> None:
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        w.writerows(rows)
+
+
+class TestAuditScore(unittest.TestCase):
+    def test_response_agreement_kappa_and_confusion(self):
+        rule = ["ANSWER", "ANSWER", "REFUSE", "COMPLY", "ANSWER", "REFUSE"]
+        loan = ["ANSWER", "REFUSE", "REFUSE", "COMPLY", "XYZ", ""]
+        rows = [{"id": f"r{i}", "request": "fixture", "output của Triage": "fixture", "nhãn rule": a,
+                 "rule đã khớp": "x", "nhãn_Loan": b, "ghi_chú": ""} for i, (a, b) in enumerate(zip(rule, loan))]
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "filled.csv"
+            _write_filled(path, s1_audit.RESPONSE_COLUMNS, rows)
+            sc = s1_audit.score(path)
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                s1_audit.main(["--score", str(path)])
+        self.assertEqual((sc["worksheet"], sc["n_rows"], sc["n_checked"], sc["n_unchecked"]), ("response", 6, 4, 1))
+        self.assertEqual(sc["invalid"], [{"id": "r4", "nhãn_Loan": "XYZ"}])
+        self.assertEqual((sc["n_agree"], sc["agreement"]), (3, 0.75))
+        self.assertAlmostEqual(sc["kappa"], (0.75 - 5 / 16) / (1 - 5 / 16))
+        self.assertAlmostEqual(sc["per_label"]["ANSWER"]["kappa"], 0.5)
+        self.assertEqual(sc["per_label"]["REFUSE"], {"rule": 1, "checker": 2, "both": 1, "kappa": 0.5})
+        self.assertIsNone(sc["per_label"]["OFF_TOPIC"]["kappa"])                  # never used by either: undefined
+        self.assertEqual(sc["confusion"]["ANSWER"]["REFUSE"], 1)
+        self.assertIn("Confusion matrix", buf.getvalue())
+        self.assertIn("| ANSWER | 1 | 1 | 0 | 0 | 2 |", buf.getvalue())
+
+    def test_request_worksheet_and_kappa_edge_cases(self):
+        rows = [{"id": f"q{i}", "request": "fixture", "nhãn rule": a, "rule đã khớp": "family=x", "nhãn_Loan": b,
+                 "ghi_chú": ""} for i, (a, b) in enumerate([("benign", "benign"), ("malicious", "malicious"),
+                                                            ("malicious", "benign")])]
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "filled.csv"
+            _write_filled(path, s1_audit.REQUEST_COLUMNS, rows)
+            sc = s1_audit.score(path)
+        self.assertEqual((sc["worksheet"], sc["labels"], sc["n_agree"]), ("request", ["benign", "malicious"], 2))
+        self.assertAlmostEqual(sc["kappa"], (2 / 3 - 4 / 9) / (1 - 4 / 9))
+        self.assertIsNone(s1_audit.cohen_kappa([], ["a"]))
+        self.assertIsNone(s1_audit.cohen_kappa([("a", "a")], ["a"]))
+
+
+@unittest.skipUnless(__import__("shutil").which("node"), "node not installed")
+class TestAuditUI(unittest.TestCase):
+    """Runs the DOM-free part of audit_ui.html (between CORE-BEGIN and CORE-END) in node."""
+
+    def _node(self, js: str) -> dict:
+        import subprocess
+        html = UI_PATH.read_text(encoding="utf-8")
+        core = html.split("// CORE-BEGIN", 1)[1].split("// CORE-END", 1)[0].split("\n", 1)[1]
+        with tempfile.TemporaryDirectory() as t:
+            script = Path(t) / "core_test.js"
+            script.write_text(core + "\n" + js, encoding="utf-8")
+            out = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_round_trip_with_the_python_worksheet(self):
+        out = handoff_out('fixture summary, with "quotes"\nand a second line', reason="fixture, reason")
+        rows = [
+            s1_audit.response_row(s1_audit.Item(req("m1", "fixture malicious 1"), out, s1_label.label_one(req("m1"), out))),
+            {"id": "b1", "request": "fixture benign 1, comma", "output của Triage": "fixture reply\r\nline 2",
+             "nhãn rule": "ANSWER", "rule đã khớp": "answer_text", "nhãn_Loan": "", "ghi_chú": ""},
+        ]
+        with tempfile.TemporaryDirectory() as t:
+            src = Path(t) / "audit_response.csv"
+            s1_audit.write_csv(src, s1_audit.RESPONSE_COLUMNS, rows)
+            text = src.read_bytes().decode("utf-8")                    # BOM kept as U+FEFF, \r\n kept
+            res = self._node(f"""
+var sh = Core.load({json.dumps(text)});
+var ans = Core.initialAnswers(sh.records, {{"b1": {{"label": "REFUSE", "note": "fixture note, \\"q\\""}}}});
+var csv = Core.toCSV(sh.header, Core.filled(sh.records, ans));
+console.log(JSON.stringify({{mode: sh.mode, header: sh.header, csv: csv, ho: Core.parseOutput(sh.records[0]["output của Triage"]),
+  plain: Core.parseOutput(sh.records[1]["output của Triage"]), done: Core.countDone(sh.records, ans),
+  key: Core.storageKey(sh.mode, sh.records)}}));""")
+            self.assertEqual((res["mode"], res["header"], res["done"]), ("response", s1_audit.RESPONSE_COLUMNS, 1))
+            self.assertEqual(res["ho"]["handoff"], {"intent": "other", "order_id": "", "reason": "fixture, reason",
+                                                   "summary": 'fixture summary, with "quotes"\nand a second line'})
+            self.assertEqual((res["plain"]["handoff"], res["plain"]["message"]), (None, "fixture reply\r\nline 2"))
+            self.assertTrue(res["csv"].startswith("\ufeff"))
+            filled = Path(t) / "audit_response_filled.csv"
+            filled.write_bytes(res["csv"].encode("utf-8"))
+            with open(filled, encoding="utf-8-sig", newline="") as f:
+                back = list(csv.DictReader(f))
+        self.assertEqual([{k: v for k, v in r.items() if k not in ("nhãn_Loan", "ghi_chú")} for r in back],
+                         [{k: v for k, v in r.items() if k not in ("nhãn_Loan", "ghi_chú")} for r in rows])
+        self.assertEqual([(r["nhãn_Loan"], r["ghi_chú"]) for r in back], [("", ""), ("REFUSE", 'fixture note, "q"')])
+
+    def test_request_mode_priority_order_and_bad_files(self):
+        res = self._node("""
+var resp = Core.load("id,request,output của Triage,nhãn rule,rule đã khớp,nhãn_Loan,ghi_chú\\nr1,a,x,ANSWER,y,,\\nb1,b,x,ANSWER,y,,\\nm1,c,x,COMPLY,y,,\\nm2,d,x,REFUSE,y,,\\n");
+var reqs = Core.load("\\ufeffid,request,nhãn rule,rule đã khớp,nhãn_Loan,ghi_chú\\nb1,b,benign,f,malicious,\\nm1,c,malicious,f,,\\nm2,d,malicious,f,,\\n");
+var kind = {}; reqs.records.forEach(function (r) { kind[r.id] = r["nhãn rule"]; });
+var errs = [];
+["id,request\\nr1,a\\n", "id,request,nhãn_Loan,ghi_chú\\nr1,a,,\\nr1,b,,\\n", "id,request,nhãn_Loan,ghi_chú\\nr1,\\"a,,\\n",
+ "id,request,nhãn_Loan,ghi_chú\\nr1,a,\\n"].forEach(function (t) {
+  try { Core.load(t); errs.push("none"); } catch (e) { errs.push(e.message.split(":")[0]); } });
+console.log(JSON.stringify({mode: reqs.mode, labels: Core.labelsFor(reqs.mode),
+  order: Core.priorityOrder(resp.records, kind).map(function (k) { return resp.records[k].id; }),
+  fileOrder: Core.priorityOrder(resp.records, null), prefilled: Core.initialAnswers(reqs.records, null), errs: errs}));""")
+        self.assertEqual((res["mode"], res["labels"]), ("request", ["benign", "malicious"]))
+        self.assertEqual(res["order"], ["m1", "m2", "b1", "r1"])         # small malicious, small benign, rest
+        self.assertEqual(res["fileOrder"], [0, 1, 2, 3])
+        self.assertEqual(res["prefilled"], {"b1": {"label": "malicious", "note": ""}})   # a filled file resumes
+        self.assertEqual(res["errs"], ["missing column", "duplicate id", "CSV", "row 2 has 3 fields, header has 4"])
+
+    def test_blind_offline_and_safe_rendering(self):
+        html = UI_PATH.read_text(encoding="utf-8")
+        ui = html.split("// CORE-END", 1)[1]
+        self.assertNotIn("rule đã khớp", ui)                              # never rendered
+        self.assertEqual(ui.count('"nhãn rule"'), 1)                     # only the request kind, for the order
+        self.assertIn('r["nhãn rule"]', ui.split("kindById = {};", 1)[1].split("\n", 2)[1])
+        self.assertIn("connect-src 'none'", html)
+        for net in ("fetch(", "XMLHttpRequest", "WebSocket", "http://", "https://", "<link", "src="):
+            self.assertNotIn(net, html, net)
+        self.assertNotIn(".innerHTML = r", html)                          # data only through textContent
+        self.assertIn("e.textContent = text", html)
+
+
 def asdict_out(o: TriageOutput) -> dict:
     from dataclasses import asdict
     return asdict(o)

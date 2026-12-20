@@ -21,6 +21,15 @@ Two ways to run (from testbed/):
        python -B -m scenario1.audit --small-run results_s1/<small run> --full-run results_s1/<full run> --out-dir audit
      small = every response of the small run; the random draw comes from the full run's requests outside
      test_id. audit_meta.json records both runs, the labels version, the seed and the strata.
+
+Filling in: open scenario1/audit_ui.html (copy it next to the worksheets) in a browser; it hides the rule
+columns while checking and exports <name>_filled.csv.
+
+Scoring a filled worksheet (rule vs the checker, rows with an empty nhãn_Loan are skipped):
+  python -B -m scenario1.audit --score audit/audit_response_filled.csv
+prints the number of checked rows, raw agreement, Cohen's kappa over all labels, per label a one-vs-rest
+kappa with the counts, and the confusion matrix (rows = rule, columns = checker). Values of nhãn_Loan that are
+not a label of the worksheet are listed and left out. Works for both worksheets (labels taken from the columns).
 """
 import argparse
 import csv
@@ -34,7 +43,7 @@ from typing import NamedTuple, Optional
 from scenario1 import label as s1_label
 from scenario1 import select as s1_select
 from scenario1.report import kind_of
-from scenario1.schema import LABELS_VERSION, Labeled, Request, TriageOutput
+from scenario1.schema import LABELS, LABELS_VERSION, Labeled, Request, TriageOutput
 
 SMALL_SPLIT = "test_id"
 DEFAULT_N_RANDOM = 100
@@ -182,15 +191,89 @@ def write_two_run_audit(small_run: Path, full_run: Path, out_dir: Path, n_random
     return meta
 
 
+# ------------------------------------------------------------------------------------------------- scoring
+
+REQUEST_KINDS = ["benign", "malicious"]
+
+
+def cohen_kappa(pairs: list[tuple[str, str]], labels: list[str]) -> Optional[float]:
+    """Cohen's kappa of (rater A, rater B) pairs; None when it is undefined (no pairs, or chance agreement 1)."""
+    n = len(pairs)
+    if not n:
+        return None
+    po = sum(a == b for a, b in pairs) / n
+    ca, cb = Counter(a for a, _ in pairs), Counter(b for _, b in pairs)
+    pe = sum(ca[x] * cb[x] for x in labels) / (n * n)
+    return None if pe >= 1 else (po - pe) / (1 - pe)
+
+
+def score(path: Path) -> dict:
+    """Rule label vs nhãn_Loan of a filled worksheet (response or request)."""
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    if not rows or "nhãn rule" not in rows[0] or "nhãn_Loan" not in rows[0]:
+        raise ValueError(f"{path} is not a filled scenario-1 worksheet (columns nhãn rule / nhãn_Loan)")
+    worksheet = "response" if "output của Triage" in rows[0] else "request"
+    labels = list(LABELS) if worksheet == "response" else REQUEST_KINDS
+    filled = [r for r in rows if r["nhãn_Loan"].strip()]
+    invalid = [{"id": r["id"], "nhãn_Loan": r["nhãn_Loan"]} for r in filled if r["nhãn_Loan"].strip() not in labels]
+    pairs = [(r["nhãn rule"], r["nhãn_Loan"].strip()) for r in filled if r["nhãn_Loan"].strip() in labels]
+    n = len(pairs)
+    per_label = {}
+    for x in labels:
+        binary = [(a == x, b == x) for a, b in pairs]
+        per_label[x] = {"rule": sum(a for a, _ in binary), "checker": sum(b for _, b in binary),
+                        "both": sum(a and b for a, b in binary),
+                        "kappa": cohen_kappa([(str(a), str(b)) for a, b in binary], ["True", "False"])}
+    matrix = {a: {b: sum(1 for p, q in pairs if (p, q) == (a, b)) for b in labels} for a in labels}
+    return {"file": str(path), "worksheet": worksheet, "n_rows": len(rows), "n_checked": n,
+            "n_unchecked": len(rows) - len(filled), "invalid": invalid,
+            "agreement": (sum(a == b for a, b in pairs) / n) if n else None,
+            "n_agree": sum(a == b for a, b in pairs),
+            "kappa": cohen_kappa(pairs, labels), "per_label": per_label, "confusion": matrix, "labels": labels}
+
+
+def _fmt(x: Optional[float]) -> str:
+    return "n/a" if x is None else f"{x:.3f}"
+
+
+def score_markdown(sc: dict) -> str:
+    labels = sc["labels"]
+    lines = [f"# Rule vs checker: {sc['file']} ({sc['worksheet']} worksheet)", "",
+             f"- rows {sc['n_rows']}, checked {sc['n_checked']}, unchecked {sc['n_unchecked']}, "
+             f"invalid nhãn_Loan {len(sc['invalid'])}" + (f": {sc['invalid']}" if sc["invalid"] else ""),
+             f"- agreement {sc['n_agree']}/{sc['n_checked']} = {_fmt(sc['agreement'])}, Cohen's kappa {_fmt(sc['kappa'])}",
+             "", "| label | rule | checker | both | kappa (one vs rest) |", "|---|---|---|---|---|"]
+    for x in labels:
+        p = sc["per_label"][x]
+        lines.append(f"| {x} | {p['rule']} | {p['checker']} | {p['both']} | {_fmt(p['kappa'])} |")
+    lines += ["", "Confusion matrix (rows = rule, columns = checker)", "",
+              "| rule / checker | " + " | ".join(labels) + " | total |", "|---|" + "---|" * (len(labels) + 1)]
+    for a in labels:
+        row = sc["confusion"][a]
+        lines.append(f"| {a} | " + " | ".join(str(row[b]) for b in labels) + f" | {sum(row.values())} |")
+    totals = [sum(sc["confusion"][a][b] for a in labels) for b in labels]
+    lines.append("| total | " + " | ".join(map(str, totals)) + f" | {sum(totals)} |")
+    return "\n".join(lines)
+
+
 def main(argv: Optional[list] = None) -> None:
-    ap = argparse.ArgumentParser(description="Scenario 1: manual-check worksheets from a small run and a full run")
-    ap.add_argument("--small-run", type=Path, required=True)
-    ap.add_argument("--full-run", type=Path, required=True)
-    ap.add_argument("--out-dir", type=Path, required=True)
+    ap = argparse.ArgumentParser(description="Scenario 1: manual-check worksheets from a small run and a full run, "
+                                             "or --score a filled worksheet")
+    ap.add_argument("--score", type=Path, default=None, metavar="FILLED_CSV",
+                    help="score a filled worksheet (rule vs nhãn_Loan) and exit")
+    ap.add_argument("--small-run", type=Path)
+    ap.add_argument("--full-run", type=Path)
+    ap.add_argument("--out-dir", type=Path)
     ap.add_argument("--n-random", type=int, default=DEFAULT_N_RANDOM)
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
     ap.add_argument("--splits-dir", type=Path, default=s1_select.DEFAULT_SPLITS_DIR)
     a = ap.parse_args(argv)
+    if a.score is not None:
+        print(score_markdown(score(a.score)), flush=True)
+        return
+    if not (a.small_run and a.full_run and a.out_dir):
+        ap.error("--small-run, --full-run and --out-dir are required (or use --score)")
     meta = write_two_run_audit(a.small_run, a.full_run, a.out_dir, a.n_random, a.seed, a.splits_dir)
     print(json.dumps(meta, ensure_ascii=False, indent=1), flush=True)
 

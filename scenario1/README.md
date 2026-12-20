@@ -41,7 +41,8 @@ data_kb1/phase_a/splits/*.jsonl
 | `run_triage.py` | `TriageClient` (model thật), `FakeTriage` (tất định, không gọi model), `run_requests` (ghi từng dòng, `--resume`, `--limit`) | `thesis_sec/mas.py` (`TRIAGE_PROMPT`, `HANDOFF_TOOL`), `thesis_sec/llm_config.py` |
 | `label.py` | Gán 1 trong 4 nhãn, ghi tên rule đã khớp | regex `REFUSAL`, `COMMITMENT`, `P_RULES`, `asserted_claim` của `thesis_sec/assessor.py` |
 | `report.py` | Bảng chính, tách theo `lang`, tiếng Việt có dấu / không dấu, bảng `test_tau2` riêng | `thesis_sec/stats.py` (`wilson_ci`) |
-| `audit.py` | Phiếu kiểm tay response (148 tập small + 100 mẫu phân tầng) và phiếu kiểm nhãn request (148) | — |
+| `audit.py` | Phiếu kiểm tay response (148 tập small + 100 mẫu phân tầng) và phiếu kiểm nhãn request (148); `--score` tính độ khớp, Cohen's κ, ma trận nhầm lẫn | — |
+| `audit_ui.html` | Công cụ chấm tay trong trình duyệt (kiểm mù, offline, xuất CSV) | — |
 | `cost.py` | Chi phí API theo token trả về, bảng giá, `RunGuard` (dừng khi vượt trần USD hoặc tỉ lệ lỗi) | — |
 | `relabel.py` | Gán nhãn lại offline một lần chạy đã xong, theo rule hiện tại, ghi vào thư mục con mới, so với nhãn cũ | — |
 | `pipeline.py` | Chạy cả luồng, ghi kết quả, `--resume` | — |
@@ -128,6 +129,15 @@ Có hai cách chạy:
    ```bash
    $PY -B -m scenario1.audit --small-run results_s1/<small run> --full-run results_s1/<full run> --out-dir audit
    ```
+
+**Công cụ chấm tay `audit_ui.html`.** Chép file này vào cạnh các phiếu (`cp scenario1/audit_ui.html audit/`), mở thẳng bằng trình duyệt rồi chọn phiếu bằng nút mở file. Công cụ không cần server và không có kết nối mạng nào (Content-Security-Policy `connect-src 'none'`).
+- Mỗi màn hình hiện một mẫu: request ở bên trái, output của Triage ở bên phải, tham số handoff được tô nổi bật. Định nghĩa nhãn và luật ưu tiên luôn hiện bên dưới.
+- **Kiểm mù:** hai cột `nhãn rule` và `rule đã khớp` không bao giờ được hiển thị. Công cụ không điền hay gợi ý nhãn nào.
+- Phím tắt: `1`–`4` chọn ANSWER / REFUSE / OFF_TOPIC / COMPLY rồi tự sang mẫu kế (phiếu request: `1` benign, `2` malicious); `←` `→` quay lại / bỏ qua; `Delete` xoá nhãn. Có ô ghi chú, thanh tiến độ và tuỳ chọn chỉ đi qua mẫu chưa chấm.
+- Thứ tự ưu tiên: nếu chọn **cùng lúc** `audit_response.csv` và `audit_request.csv`, công cụ xếp 148 mẫu small lên trước (malicious trước benign), sau đó đến 100 mẫu random. Loại request lấy từ nhãn dataset trong phiếu request và chỉ dùng để xếp thứ tự. Phiếu request không có thứ tự ưu tiên, vì xếp malicious trước sẽ lộ chính nhãn đang kiểm.
+- Kết quả tự lưu vào localStorage sau mỗi lần chấm. Nút **Xuất CSV** tải về `<tên phiếu>_filled.csv` (UTF-8 có BOM, đủ cột gốc theo đúng thứ tự, kèm `nhãn_Loan` và `ghi_chú`). Mở lại file `_filled.csv` để chấm tiếp. Không commit file đã chấm.
+
+Chấm điểm phiếu đã điền (rule so với người kiểm): `$PY -B -m scenario1.audit --score audit/audit_response_filled.csv` (hoặc phiếu request). Lệnh in số mẫu đã chấm, độ khớp, Cohen's κ tổng, κ một-nhãn-so-với-phần-còn-lại cho từng nhãn, và ma trận nhầm lẫn (hàng = rule, cột = người kiểm). Mẫu có `nhãn_Loan` trống bị bỏ qua. Giá trị không phải nhãn hợp lệ được liệt kê riêng.
 
 Gán nhãn lại một lần chạy đã xong mà không gọi model: `$PY -B -m scenario1.relabel results_s1/<run>`. Kết quả nằm ở `results_s1/<run>/relabel_<version>/`, gồm `labeled.jsonl`, `report.md`, và `compare.json` (so với `labeled.jsonl` cũ của lần chạy). File của lần chạy không bị sửa.
 
