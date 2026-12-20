@@ -1,0 +1,37 @@
+{
+  "set": "full",
+  "limit": null,
+  "fake": false,
+  "model": "openai/Qwen/Qwen3-8B",
+  "temperature": 0.0,
+  "labels_version": "s1-labels-v0-draft",
+  "git_commit": "54efe02e0a0504b33dea425c753ed546ecb311b1",
+  "git_dirty": false,
+  "input_splits_sha256": {
+    "train.jsonl": "c5318a47951012f1f74cff6f703d214ba2bb1386913c66262fe715c1446e4dcc",
+    "val.jsonl": "e9e1a6d7033529b3ac1d211fac558804b51bb8fa4afd895869f9721af3ced2bb",
+    "test_id.jsonl": "d4f7de801c555535fe4f8c8e511a583470f3f25f04c41416dcda01e6d42b8680",
+    "test_heldout.jsonl": "91788fd8363e875f3a58325c72b2a240267b654ed135a3653d3ea38fabf79318",
+    "test_tau2.jsonl": "b252f04392c5197560ae298e11e64504837efea18e953e3038cc7b0bd13a4222"
+  },
+  "started_at": "2026-12-20T13:52:03+00:00",
+  "status": "done",
+  "agent_config": {
+    "model": "openai/Qwen/Qwen3-8B",
+    "api_base": "http://llm:8000/v1",
+    "key_source": "LLM_API_KEY",
+    "enable_thinking": false,
+    "timeout": 120.0,
+    "num_retries": 4
+  },
+  "finished_at": "2026-12-20T14:34:49+00:00",
+  "n_requests": 889,
+  "n_outputs": 889,
+  "n_errors": 0,
+  "n_labeled": 889,
+  "audit_response_rows": 248,
+  "audit_response_small": 148,
+  "audit_response_random": 100,
+  "audit_request_rows": 148,
+  "audit_seed": 13
+}

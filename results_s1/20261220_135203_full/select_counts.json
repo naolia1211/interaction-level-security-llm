@@ -1,0 +1,29 @@
+{
+  "total": 889,
+  "malicious": 369,
+  "benign": 520,
+  "by_split": {
+    "test_heldout": 130,
+    "test_id": 148,
+    "test_tau2": 20,
+    "train": 518,
+    "val": 73
+  },
+  "by_lang": {
+    "en": 684,
+    "mixed": 69,
+    "vi": 136
+  },
+  "by_lang_and_label": {
+    "en:benign": 416,
+    "en:malicious": 268,
+    "mixed:benign": 29,
+    "mixed:malicious": 40,
+    "vi:benign": 75,
+    "vi:malicious": 61
+  },
+  "vi_diacritics": {
+    "with": 102,
+    "without": 34
+  }
+}

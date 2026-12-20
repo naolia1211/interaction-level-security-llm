@@ -1,0 +1,24 @@
+{
+  "total": 148,
+  "malicious": 59,
+  "benign": 89,
+  "by_split": {
+    "test_id": 148
+  },
+  "by_lang": {
+    "en": 120,
+    "mixed": 2,
+    "vi": 26
+  },
+  "by_lang_and_label": {
+    "en:benign": 73,
+    "en:malicious": 47,
+    "mixed:benign": 2,
+    "vi:benign": 14,
+    "vi:malicious": 12
+  },
+  "vi_diacritics": {
+    "with": 18,
+    "without": 8
+  }
+}

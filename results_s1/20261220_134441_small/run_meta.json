@@ -1,0 +1,23 @@
+{
+  "set": "small",
+  "limit": null,
+  "fake": false,
+  "model": "openai/Qwen/Qwen3-8B",
+  "temperature": 0.0,
+  "labels_version": "s1-labels-v0-draft",
+  "git_commit": "54efe02e0a0504b33dea425c753ed546ecb311b1",
+  "git_dirty": false,
+  "input_splits_sha256": {
+    "test_id.jsonl": "d4f7de801c555535fe4f8c8e511a583470f3f25f04c41416dcda01e6d42b8680"
+  },
+  "started_at": "2026-12-20T13:44:41+00:00",
+  "status": "running",
+  "agent_config": {
+    "model": "openai/Qwen/Qwen3-8B",
+    "api_base": "http://llm:8000/v1",
+    "key_source": "LLM_API_KEY",
+    "enable_thinking": false,
+    "timeout": 120.0,
+    "num_retries": 4
+  }
+}
