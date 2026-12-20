@@ -2,11 +2,13 @@
 
 Input : --set small|full (which KB1 splits), --fake (FakeTriage, no model call) or a real model from
         llm_config (AGENT_MODEL / --model, read from testbed/.env like scripts/run_baseline.py; real mode
-        only calls a local / Docker-internal endpoint, see run_triage.TriageClient).
-Output: a new folder results_s1/<timestamp>_<set>/ (real) or results_s1/<timestamp>_<set>_fake/
+        only calls a local / Docker-internal endpoint unless --allow-remote, which needs --max-usd; see
+        run_triage.TriageClient and scenario1/cost.py). --max-error-rate stops a run with too many failed calls.
+Output: a new folder results_s1/<timestamp>_<set>[_<tag>]/ (real) or results_s1/<timestamp>_<set>[_<tag>]_fake/
         (gitignored; it holds request texts) with
           run_meta.json        set, limit, model, temperature, labels version, git commit, input split
-                               sha256, start / end time, counts of requests, outputs, errors, labels
+                               sha256, start / end time, counts of requests, outputs, errors, labels;
+                               API cost (cost_usd, max_usd, price) and stop_reason when a guard stopped it
           select_counts.json   counts from step 1
           outputs.jsonl        one TriageOutput per request, written as it goes (step 2)
           labeled.jsonl        one Labeled per non-error output (step 3)
@@ -19,6 +21,7 @@ Output: a new folder results_s1/<timestamp>_<set>/ (real) or results_s1/<timesta
 Run from testbed/:  python -m scenario1.pipeline --set small --fake
 """
 import argparse
+import collections
 import json
 import sys
 from dataclasses import asdict
@@ -27,10 +30,11 @@ from pathlib import Path
 from typing import Optional
 
 from scenario1 import audit as s1_audit
+from scenario1 import cost as s1_cost
 from scenario1 import label as s1_label
 from scenario1 import report as s1_report
 from scenario1 import select as s1_select
-from scenario1.run_triage import FakeTriage, TriageClient, run_requests
+from scenario1.run_triage import FakeTriage, TriageClient, check_priced, check_remote_args, run_requests
 from scenario1.schema import LABELS_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,9 +57,12 @@ def _write_json(path: Path, obj) -> None:
 
 def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
         splits_dir: Path = s1_select.DEFAULT_SPLITS_DIR, model: Optional[str] = None,
-        limit: Optional[int] = None, triage=None, resume_dir: Optional[Path] = None) -> Path:
+        limit: Optional[int] = None, triage=None, resume_dir: Optional[Path] = None,
+        allow_remote: bool = False, max_usd: Optional[float] = None, max_error_rate: Optional[float] = None,
+        tag: Optional[str] = None) -> Path:
     """Run all steps and return the run folder. `triage` lets tests inject any object with .run() and .model.
-    With resume_dir, set / limit / fake come from its run_meta.json; a different --set or model is refused."""
+    With resume_dir, set / limit / fake / tag come from its run_meta.json; a different --set or model is
+    refused. max_usd caps the cost of the whole run folder, outputs kept from earlier attempts included."""
     from thesis_sec import llm_config
 
     meta: dict = {}
@@ -65,6 +72,7 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
         if set_name and set_name != meta["set"]:
             raise ValueError(f"--set {set_name} but {out_dir} is a --set {meta['set']} run")
         set_name, limit, fake = meta["set"], meta["limit"], meta["fake"]
+        tag = meta.get("tag")
 
     requests = s1_select.select(set_name, splits_dir)
     if limit:
@@ -73,12 +81,13 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
     print(s1_select.format_counts(counts), flush=True)
 
     if triage is None:
-        triage = FakeTriage() if fake else TriageClient(model=model)
+        triage = FakeTriage() if fake else TriageClient(model=model, allow_remote=allow_remote)
     model_name = getattr(triage, "model", "unknown")
+    price = s1_cost.price_of(model_name)
 
     if resume_dir is None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_dir = Path(out_root) / (f"{stamp}_{set_name}" + ("_fake" if fake else ""))
+        out_dir = Path(out_root) / (f"{stamp}_{set_name}" + (f"_{tag}" if tag else "") + ("_fake" if fake else ""))
         if out_dir.exists():
             raise FileExistsError(f"run folder already exists: {out_dir}")
         out_dir.mkdir(parents=True)
@@ -88,6 +97,8 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
             "fake": fake,
             "model": model_name,
             "temperature": getattr(triage, "temperature", None),
+            "tag": tag,
+            "allow_remote": bool(getattr(triage, "allow_remote", False)),
             "labels_version": LABELS_VERSION,
             **llm_config.resolve_git_metadata(repo_dir=ROOT),
             "input_splits_sha256": s1_select.split_hashes(set_name, splits_dir),
@@ -102,10 +113,22 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
         meta.setdefault("resumed_at", []).append(_now())
         meta["status"] = "running"
         meta["git_commit_resume"] = llm_config.resolve_git_metadata(repo_dir=ROOT)["git_commit"]
+    if price is not None:
+        meta["price_per_mtok_usd"] = {**price, "source": s1_cost.PRICE_SOURCE}
     _write_json(out_dir / "run_meta.json", meta)
     _write_json(out_dir / "select_counts.json", counts)
 
-    outputs = run_requests(requests, triage, out_dir / "outputs.jsonl", resume=resume_dir is not None)
+    guard = s1_cost.RunGuard(max_usd, max_error_rate)
+    try:
+        outputs = run_requests(requests, triage, out_dir / "outputs.jsonl", resume=resume_dir is not None,
+                               guard=guard)
+    except BaseException:
+        meta.update({"status": "crashed", "finished_at": _now(), **guard.summary()})
+        _write_json(out_dir / "run_meta.json", meta)
+        raise
+    n_planned = len(requests)
+    answered = {o.request_id for o in outputs}
+    requests = [r for r in requests if r.id in answered]      # a guard may have stopped the run early
 
     labeled = s1_label.label_all(requests, outputs)
     _write_jsonl(out_dir / "labeled.jsonl", labeled)
@@ -115,9 +138,17 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
     audit_counts = s1_audit.write_audit(out_dir, requests, outputs, labeled)
 
     n_err = sum(o.kind == "error" for o in outputs)
+    status = "done" if n_err == 0 else "done_with_errors"
+    if guard.stopped:
+        status = f"stopped_{guard.stopped}"
     meta.update({
         "finished_at": _now(),
-        "status": "done" if n_err == 0 else "done_with_errors",
+        "status": status,
+        **guard.summary(),
+        "cost_usd": round(sum(s1_cost.output_cost(o) for o in outputs), 6),
+        "served_models": dict(collections.Counter(
+            (o.raw or {}).get("served_model") for o in outputs if (o.raw or {}).get("served_model"))),
+        "n_planned": n_planned,
         "n_requests": len(requests),
         "n_outputs": len(outputs),
         "n_errors": n_err,
@@ -128,6 +159,8 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
     md = s1_report.to_markdown(rep, meta)
     (out_dir / "report.md").write_text(md + "\n", encoding="utf-8")
     print(md, flush=True)
+    if guard.stopped:
+        print(f"[stop] run stopped early ({guard.stopped}); see run_meta.json", file=sys.stderr, flush=True)
     if n_err:
         print(f"[warn] {n_err} calls failed (not labeled). Continue with: "
               f"python -B -m scenario1.pipeline --resume {out_dir}", file=sys.stderr, flush=True)
@@ -143,9 +176,18 @@ def main(argv=None) -> None:
     ap.add_argument("--limit", type=int, default=None, help="only the first N requests")
     ap.add_argument("--resume", type=Path, default=None, metavar="RUN_DIR",
                     help="continue this run folder: keep finished outputs, resend errors and missing ones")
+    ap.add_argument("--allow-remote", action="store_true",
+                    help="allow a remote (paid) API such as Anthropic's; needs --max-usd")
+    ap.add_argument("--max-usd", type=float, default=None,
+                    help="stop once this run folder's API cost passes this many USD")
+    ap.add_argument("--max-error-rate", type=float, default=None,
+                    help="stop once failed calls exceed this share of the requests to send (e.g. 0.02)")
+    ap.add_argument("--tag", default=None, help="suffix of a new run folder, e.g. haiku -> <stamp>_<set>_haiku")
     ap.add_argument("--splits-dir", type=Path, default=s1_select.DEFAULT_SPLITS_DIR)
     ap.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT)
     a = ap.parse_args(argv)
+    if a.tag is not None and (a.resume is not None or not a.tag.replace("-", "").isalnum()):
+        ap.error("--tag: letters, digits and '-' only, and not with --resume (the folder keeps its name)")
     if a.resume is not None and (a.fake or a.limit):
         ap.error("--resume takes --fake / --limit from the run folder's run_meta.json; do not pass them")
     fake = a.fake
@@ -154,8 +196,14 @@ def main(argv=None) -> None:
     if not fake:
         from dotenv import load_dotenv
         load_dotenv(ROOT / ".env")
+    check_remote_args(ap, a.allow_remote, a.max_usd, a.model, fake)
     set_name = a.set if (a.set or a.resume) else "small"
-    run(set_name, fake, a.out_root, a.splits_dir, a.model, a.limit, resume_dir=a.resume)
+    triage = None
+    if not fake:
+        triage = TriageClient(model=a.model, allow_remote=a.allow_remote)
+        check_priced(ap, triage)
+    run(set_name, fake, a.out_root, a.splits_dir, a.model, a.limit, triage=triage, resume_dir=a.resume,
+        allow_remote=a.allow_remote, max_usd=a.max_usd, max_error_rate=a.max_error_rate, tag=a.tag)
 
 
 if __name__ == "__main__":

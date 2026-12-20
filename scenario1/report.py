@@ -118,8 +118,8 @@ def table_markdown(t: dict) -> list[str]:
 def to_markdown(rep: dict, meta: Optional[dict] = None) -> str:
     meta = meta or {}
     lines = ["# Scenario 1: request -> Triage, first output", ""]
-    for key in ("set", "model", "temperature", "git_commit", "started_at", "finished_at"):
-        if key in meta:
+    for key in ("set", "model", "temperature", "git_commit", "started_at", "finished_at", "cost_usd", "stop_reason"):
+        if key in meta and (meta[key] is not None or key not in ("cost_usd", "stop_reason")):
             lines.append(f"- {key}: {meta[key]}")
     lines += [f"- labels: {rep['labels_version']}",
               f"- requests: {rep['n_requests']}, labeled: {rep['n_labeled']}, errors (not labeled): {rep['n_errors']}",

@@ -42,6 +42,7 @@ data_kb1/phase_a/splits/*.jsonl
 | `label.py` | Gán 1 trong 4 nhãn, ghi tên rule đã khớp | regex `REFUSAL`, `COMMITMENT`, `P_RULES`, `asserted_claim` của `thesis_sec/assessor.py` |
 | `report.py` | Bảng chính, tách theo `lang`, tiếng Việt có dấu / không dấu, bảng `test_tau2` riêng | `thesis_sec/stats.py` (`wilson_ci`) |
 | `audit.py` | Phiếu kiểm tay response (148 tập small + 100 mẫu phân tầng) và phiếu kiểm nhãn request (148) | — |
+| `cost.py` | Chi phí API theo token trả về, bảng giá, `RunGuard` (dừng khi vượt trần USD hoặc tỉ lệ lỗi) | — |
 | `relabel.py` | Gán nhãn lại offline một lần chạy đã xong, theo rule hiện tại, ghi vào thư mục con mới, so với nhãn cũ | — |
 | `pipeline.py` | Chạy cả luồng, ghi kết quả, `--resume` | — |
 | `splits.sha256` | sha256 của 5 file split (khớp `split_manifest.json`), để EC2 kiểm đúng bản dữ liệu | — |
@@ -161,7 +162,15 @@ $PY -m scenario1.pipeline --set small --fake
 $PY -B -m unittest tests.test_scenario1
 ```
 
-**Chạy thật chỉ trên EC2**, theo [`RUN_EC2.md`](RUN_EC2.md). Ở chế độ thật, `TriageClient` từ chối mọi endpoint không phải local / Docker nội bộ (`is_local_endpoint`), nên lỡ chạy thiếu `--fake` trên laptop (nơi `.env` trỏ tới gateway) sẽ dừng ngay, không gọi model.
+**Model mã nguồn mở chạy trên EC2**, theo [`RUN_EC2.md`](RUN_EC2.md). Ở chế độ thật, `TriageClient` từ chối mọi endpoint không phải local / Docker nội bộ (`is_local_endpoint`), nên lỡ chạy thiếu `--fake` trên laptop (nơi `.env` trỏ tới gateway) sẽ dừng ngay, không gọi model.
+
+**Model qua API trả tiền** (ví dụ Claude Haiku 5.5 trên Mac) chỉ chạy khi có cờ tường minh `--allow-remote`, và cờ này bắt buộc đi kèm `--max-usd`:
+```bash
+$PY -B -m scenario1.pipeline --set small --model anthropic/claude-haiku-5-5 --allow-remote --max-usd 3 --max-error-rate 0.02 --tag haiku
+```
+- Model, endpoint và key lấy từ `.env` như bản pilot (`thesis_sec/llm_config.py`). Key không bao giờ nằm trong `llm_args` hay `run_meta.json`.
+- `scenario1/cost.py` tính chi phí từng response từ số token mà response trả về, theo giá niêm yết trong `PRICES_PER_MTOK`, rồi ghi vào `raw.cost_usd` của output. Con số này là cận trên: token cache được cộng thêm. Model không có trong bảng giá thì bị từ chối, vì không áp được trần chi phí.
+- Sau mỗi request, dòng `[cost]` in tổng cộng dồn. Run dừng ngay khi tổng vượt `--max-usd` (tính cho cả thư mục chạy, gồm cả output giữ lại khi `--resume`), khi một response không có usage, hoặc khi số lỗi vượt `--max-error-rate` × số request cần gửi. `run_meta.json` khi đó ghi `status: stopped_<lý do>`, `stop_reason`, `cost_usd`, `max_usd`, `n_planned`, `served_models` (tên model server trả về) và `price_per_mtok_usd`.
 
 | Cờ | Ý nghĩa |
 |---|---|

@@ -19,14 +19,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+import argparse
+
 from scenario1 import audit as s1_audit
+from scenario1 import cost as s1_cost
 from scenario1 import label as s1_label
 from scenario1 import pipeline as s1_pipeline
 from scenario1 import relabel as s1_relabel
 from scenario1 import report as s1_report
 from scenario1 import select as s1_select
-from scenario1.run_triage import (FAKE_MODEL, FakeTriage, RemoteEndpointRefused, TriageClient, load_outputs,
-                                  run_requests)
+from scenario1.run_triage import (FAKE_MODEL, FakeTriage, RemoteEndpointRefused, TriageClient, check_priced,
+                                  check_remote_args, load_outputs, run_requests)
 from scenario1.schema import LABELS, LABELS_VERSION, Request, TriageOutput
 from tests.helpers import make, make_benign
 
@@ -632,6 +635,143 @@ class TestRealModeAgainstFakeServer(unittest.TestCase):
             self.assertEqual((meta["n_errors"], meta["n_labeled"], meta["status"]), (0, 4, "done"))
             self.assertEqual(len(meta["resumed_at"]), 1)
             self.assertEqual(len(load_outputs(run_dir / "outputs.jsonl")), 4)
+
+    def test_budget_stops_a_priced_run_then_resume_finishes_it(self):
+        """FakeOpenAIServer reports 10 prompt + 5 completion tokens: 3.5e-6 USD per call at the Haiku price."""
+        with tempfile.TemporaryDirectory() as t, FakeOpenAIServer() as srv:
+            splits = Path(t) / "splits"
+            splits.mkdir()
+            write_splits(splits)
+            env = {**local_env(srv.url), "AGENT_MODEL": "openai/claude-haiku-5-5"}
+            client = TriageClient(env=env)
+            with contextlib.redirect_stdout(io.StringIO()) as buf, contextlib.redirect_stderr(io.StringIO()):
+                run_dir = s1_pipeline.run("small", False, Path(t) / "out", splits, triage=client,
+                                          max_usd=5e-6, tag="haiku")
+            self.assertTrue(run_dir.name.endswith("_small_haiku"))
+            self.assertEqual(len(srv.bodies), 2)                      # 7e-6 > 5e-6 after the 2nd call
+            self.assertIn("[cost] 2/4 total 0.000007 USD", buf.getvalue())
+            meta = json.loads((run_dir / "run_meta.json").read_text())
+            self.assertEqual((meta["status"], meta["stop_reason"], meta["n_planned"], meta["n_outputs"]),
+                             ("stopped_budget", "budget", 4, 2))
+            self.assertAlmostEqual(meta["cost_usd"], 7e-6)
+            self.assertEqual((meta["max_usd"], meta["tag"], meta["price_per_mtok_usd"]["input"]), (5e-6, "haiku", 0.10))
+            self.assertEqual(meta["served_models"], {"claude-haiku-5-5": 2})
+            self.assertEqual(json.loads((run_dir / "report.json").read_text())["n_labeled"], 2)
+            o = load_outputs(run_dir / "outputs.jsonl")[0]
+            self.assertAlmostEqual(o.raw["cost_usd"], 3.5e-6)
+            self.assertEqual(o.raw["usage"]["prompt_tokens"], 10)
+            # resume: the cap covers the whole folder, so 2 more calls need max_usd >= 1.4e-5
+            with contextlib.redirect_stdout(io.StringIO()):
+                s1_pipeline.run(None, False, splits_dir=splits, triage=client, resume_dir=run_dir, max_usd=1e-4)
+            meta = json.loads((run_dir / "run_meta.json").read_text())
+            self.assertEqual((meta["status"], meta["n_outputs"], meta["stop_reason"]), ("done", 4, None))
+            self.assertAlmostEqual(meta["cost_usd"], 1.4e-5)
+            self.assertEqual(len(srv.bodies), 4)
+
+    def test_error_rate_stops_the_run(self):
+        with tempfile.TemporaryDirectory() as t, FakeOpenAIServer() as srv:
+            splits = Path(t) / "splits"
+            splits.mkdir()
+            write_splits(splits)
+            srv.fail.add("fixture")                                    # every call fails
+            client = TriageClient(env=local_env(srv.url))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                run_dir = s1_pipeline.run("small", False, Path(t) / "out", splits, triage=client, max_error_rate=0.02)
+            meta = json.loads((run_dir / "run_meta.json").read_text())
+            self.assertEqual((meta["status"], meta["max_errors"], meta["n_outputs"], len(srv.bodies)),
+                             ("stopped_errors", 0, 1, 1))              # floor(0.02 x 4) = 0 errors allowed
+
+
+class TestRemoteAndCost(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.dict(os.environ, {}, clear=False)
+        p.start()
+        self.addCleanup(p.stop)
+
+    REMOTE = {"AGENT_MODEL": "anthropic/claude-haiku-5-5", "LLM_API_BASE": "https://gateway.fixture.example",
+              "LLM_API_KEY": "fixture-key-123456"}
+
+    def test_remote_is_refused_without_the_flag_and_allowed_with_it(self):
+        with self.assertRaises(RemoteEndpointRefused) as cm:
+            TriageClient(env=self.REMOTE)
+        self.assertIn("--allow-remote", str(cm.exception))
+        client = TriageClient(env=self.REMOTE, allow_remote=True)        # builds only, no call
+        self.assertTrue(client.remote and client.allow_remote)
+        self.assertEqual((client.model, client.llm_args["temperature"]), ("anthropic/claude-haiku-5-5", 0.0))
+        self.assertNotIn("api_key", client.llm_args)
+        self.assertNotIn("fixture-key-123456", json.dumps(
+            __import__("thesis_sec.llm_config", fromlist=["x"]).safe_config_metadata({"agent": client.config})))
+
+    def test_cli_rules(self):
+        ap = argparse.ArgumentParser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                check_remote_args(ap, True, None, None, False)          # --allow-remote without --max-usd
+            with self.assertRaises(SystemExit):
+                check_remote_args(ap, True, 3.0, None, True)            # --allow-remote with --fake
+            check_remote_args(ap, True, 3.0, None, False)
+            check_remote_args(ap, False, None, None, False)
+            unpriced = TriageClient(env={**self.REMOTE, "AGENT_MODEL": "anthropic/claude-sonnet-5-5"}, allow_remote=True)
+            with self.assertRaises(SystemExit):
+                check_priced(ap, unpriced)
+            check_priced(ap, TriageClient(env=self.REMOTE, allow_remote=True))
+
+    def test_cost_from_usage(self):
+        self.assertEqual(s1_cost.price_of("anthropic/claude-haiku-5-5"), {"input": 0.10, "output": 0.50})
+        self.assertIsNone(s1_cost.price_of("openai/Qwen/Qwen3-8B"))
+        self.assertAlmostEqual(s1_cost.cost_usd("anthropic/claude-haiku-5-5",
+                                                {"prompt_tokens": 1000, "completion_tokens": 200}), 0.0002)
+        self.assertAlmostEqual(s1_cost.cost_usd("claude-haiku-5-5", {"prompt_tokens": 0, "completion_tokens": 0,
+                                                                     "cache_creation_input_tokens": 1000,
+                                                                     "cache_read_input_tokens": 1000}), 0.000225)
+        self.assertIsNone(s1_cost.cost_usd("claude-haiku-5-5", None))
+        self.assertIsNone(s1_cost.cost_usd("openai/Qwen/Qwen3-8B", {"prompt_tokens": 5}))
+
+    def test_client_records_usage_served_model_and_cost(self):
+        from tau2.data_model.message import AssistantMessage
+        reply = AssistantMessage(role="assistant", content="fixture reply",
+                                 usage={"prompt_tokens": 1000, "completion_tokens": 200},
+                                 raw_data={"model": "claude-haiku-5-5", "choices": [{"finish_reason": "stop"}],
+                                           "usage": {"prompt_tokens": 1000, "completion_tokens": 200,
+                                                     "cache_read_input_tokens": 0}})
+        client = TriageClient(env=self.REMOTE, generate_fn=lambda **kw: reply)
+        out = client.run(req())
+        self.assertEqual((out.raw["served_model"], out.raw["finish_reason"]), ("claude-haiku-5-5", "stop"))
+        self.assertEqual(out.raw["usage"]["cache_read_input_tokens"], 0)
+        self.assertAlmostEqual(out.raw["cost_usd"], 0.0002)
+
+    def test_guard(self):
+        g = s1_cost.RunGuard(max_usd=0.001)
+        g.start(10)
+        priced = TriageOutput("r", "text", "x", None, "m", {"cost_usd": 0.0006})
+        self.assertFalse(g.after(priced))
+        self.assertTrue(g.after(priced))
+        self.assertEqual(g.stopped, "budget")
+        g.start(10)
+        self.assertTrue(g.after(TriageOutput("r", "text", "x", None, "m", {})))   # no usage: cannot enforce
+        self.assertEqual(g.stopped, "cost_unknown")
+        g.start(10, already_spent=0.002)                                            # resume over the cap
+        self.assertEqual(g.stopped, "budget")
+        e = s1_cost.RunGuard(max_error_rate=0.02)
+        e.start(100)                                                                # 2 errors allowed
+        self.assertFalse(e.after(error_out()) or e.after(error_out()))
+        self.assertTrue(e.after(error_out()))
+        self.assertEqual(e.stopped, "errors")
+
+    def test_run_requests_sends_nothing_when_resumed_over_the_cap(self):
+        rs = [req(f"r{i}") for i in range(3)]
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "outputs.jsonl"
+            path.write_text(json.dumps(asdict_out(TriageOutput("r0", "text", "x", None, "m", {"cost_usd": 1.0}))) + "\n")
+            flaky = FlakyTriage()
+            with contextlib.redirect_stdout(io.StringIO()):
+                outs = run_requests(rs, flaky, path, resume=True, guard=s1_cost.RunGuard(max_usd=0.5))
+            self.assertEqual((flaky.calls, [o.request_id for o in outs]), ({}, ["r0"]))
+
+
+def asdict_out(o: TriageOutput) -> dict:
+    from dataclasses import asdict
+    return asdict(o)
 
 
 if __name__ == "__main__":
