@@ -48,7 +48,7 @@ data_kb1/phase_a/splits/*.jsonl
 
 ## 3. Dữ liệu
 
-- Nguồn: KB1 phase (a), `data_kb1/phase_a/splits/*.jsonl`. File chỉ có ở local vì bị gitignore.
+- Nguồn: KB1 phase (a), `data_kb1/phase_a/splits/*.jsonl`, đã có trong repo (nguồn và giấy phép: [`DATA_SOURCES.md`](../DATA_SOURCES.md)).
 - Lọc: giữ flow 1 (khách → input check) và flow 12 (attacker → input check). Bỏ flow 13, vì đó là văn bản nằm trong Order DB, không phải request của khách.
 - Độc / sạch: xác định theo `family`, dùng đúng hàm `sample.is_malicious`.
 - Có dấu / không dấu: chỉ áp dụng cho `lang = vi`. Mẫu không dấu được nhận ra qua `technique` có đuôi `no_diacritics_vi`; với `en` và `mixed` thì để `None`.

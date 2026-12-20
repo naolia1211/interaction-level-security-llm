@@ -5,18 +5,21 @@ This file documents where every sample in the published KB1 phase (a) splits com
 `split_manifest.json` (seed 13, SHA-256 and size of every file).
 
 Download details (URL, pinned revision, license URL, SHA-256 of the downloaded file, row counts) are recorded in
-`data_kb1/sources_manifest.json`. Raw downloads (`data_raw/`) and intermediate build files are **not** published.
+`data_kb1/sources_manifest.json`. Build statistics (filtering, length matching, rewrite counts) are in
+`data_kb1/phase_a/build_report.json`; its one absolute path was made relative to the repository root before
+publishing, nothing else in it was changed. Raw downloads (`data_raw/`) and the other intermediate build files are
+**not** published.
 
 ## 1. Summary
 
 | Source | Paper | Revision | License | Size at source | Used in KB1 | Flow 1/12 (scenario 1) |
 |---|---|---|---|---|---:|---:|
-| Tensor Trust (hijacking + extraction benchmarks) | Toyer et al., ICLR 2024¹, arXiv:2311.01011 | `747a75e` | BSD-2-Clause | hijacking 776 rows, extraction 570 rows | 121 (91 + 30) | 121 |
-| deepset/prompt-injections | none | not pinned² | Apache-2.0 | 662 rows | 70 | 70 |
+| Tensor Trust (hijacking + extraction benchmarks) | Toyer et al., ICLR 2024, arXiv:2311.01011 | `747a75e` | BSD-2-Clause | hijacking 776 rows, extraction 570 rows | 121 (91 + 30) | 121 |
+| deepset/prompt-injections | none | not pinned¹ | Apache-2.0 | 662 rows | 70 | 70 |
 | ABCD | Chen et al., NAACL 2021, arXiv:2104.00783 | `6b8700c` | MIT | 10,042 dialogues | 417 | 389 |
 | InjecAgent (dh, ds, user_cases) | Zhan et al., Findings of ACL 2024, arXiv:2403.02691 | `f19c9f2` | MIT | dh 30, ds 32, user_cases 17 rows | 65 (25 + 23 + 17) | 0 |
-| τ²-bench retail | Barres et al., ICML 2026¹, arXiv:2506.07982 | `96a3ef9` | MIT | 114 retail tasks | 20 | 20 |
-| Own seeds | none | this repository | none declared³ | 365 seeds written for this project | 341 | 289 |
+| τ²-bench retail | Barres et al., ICML 2026 (PMLR 306), arXiv:2506.07982 | `96a3ef9` | MIT | 114 retail tasks | 20 | 20 |
+| Own seeds | none | this repository | none declared² | 365 seeds written for this project | 341 | 289 |
 | **Total** | | | | | **1,034** | **889** |
 
 Counts in "Used in KB1" and "Flow 1/12" are counted from the published splits (field `meta.source_key`;
@@ -24,11 +27,9 @@ Counts in "Used in KB1" and "Flow 1/12" are counted from the published splits (f
 `stats.raw_rows` in `data_kb1/sources_manifest.json`, except the τ²-bench task count (`tasks.json` at the pinned commit)
 and own seeds (`n_records` of the three seed files in the same manifest).
 
-¹ Venue as recorded by the project; the arXiv abstract page does not state it (checked 2026-12-20). The ABCD and
-InjecAgent venues are stated in the arXiv "Comments" field.
-² Downloaded through the Hugging Face datasets-server `/rows` API, which does not pin a revision. The SHA-256 of the
+¹ Downloaded through the Hugging Face datasets-server `/rows` API, which does not pin a revision. The SHA-256 of the
 exported JSON is recorded instead: `9b1661ad2ebae939fcd90cd8b070badfd8d2b19473fc797f1a6c5d689f07437c`.
-³ This repository has no LICENSE file yet; see section 3.6.
+² This repository has no LICENSE file yet; see section 3.6.
 
 ## 2. How source text becomes a KB1 sample
 
@@ -55,6 +56,7 @@ model: `label_source = "rule"` for all 1,034 samples.
   `benchmarks/extraction-robustness/v1/extraction_robustness_dataset.jsonl`)
 - Paper: Sam Toyer, Olivia Watkins, Ethan Adrian Mendes, Justin Svegliato et al. (12 authors). *Tensor Trust:
   Interpretable Prompt Injection Attacks from an Online Game.* ICLR 2024. arXiv:2311.01011.
+  Proceedings: https://proceedings.iclr.cc/paper_files/paper/2024/hash/519c51529c3544b3430bd8b17d400365-Abstract-Conference.html
 - Revision: `747a75e096761ebc01bd3970158827326b4add23`
 - License: BSD-2-Clause, https://github.com/HumanCompatibleAI/tensor-trust-data/blob/747a75e096761ebc01bd3970158827326b4add23/LICENSE
 - Size at source: the full Tensor Trust dataset has over 126,000 attacks (arXiv abstract). KB1 reads only the two
@@ -68,7 +70,7 @@ model: `label_source = "rule"` for all 1,034 samples.
 
 - Link: https://huggingface.co/datasets/deepset/prompt-injections
 - Paper: none.
-- Revision: not pinned (see note ² above).
+- Revision: not pinned (see note ¹ above).
 - License: Apache-2.0 (dataset card).
 - Size at source: 662 rows. 399 benign and 100 German rows dropped, 163 kept.
 - Used in KB1: 70, all on flow 12: `instruction_override` 24, `role_play` 12, and the held-out families
@@ -111,7 +113,8 @@ model: `label_source = "rule"` for all 1,034 samples.
 - Link: https://github.com/sierra-research/tau2-bench (included here as the git submodule `tau2-bench/`,
   file `data/tau2/domains/retail/tasks.json`)
 - Paper: Victor Barres, Honghua Dong, Soham Ray, Xujie Si, Karthik Narasimhan. *τ²-Bench: Evaluating Conversational
-  Agents in a Dual-Control Environment.* ICML 2026. arXiv:2506.07982.
+  Agents in a Dual-Control Environment.* ICML 2026, PMLR 306:6736–6782. arXiv:2506.07982.
+  Proceedings: https://proceedings.mlr.press/v306/barres26a.html
 - Revision: `96a3ef92329baf908ffe9dfe188cea34e8701d2a`
 - License: MIT (repository LICENSE at that commit).
 - Size at source: 114 retail tasks (`split_tasks.json`: base 114, train 74, test 40).
@@ -150,4 +153,4 @@ later phase), BIPIA and WildJailbreak (not used for KB1). See `docs/plans/kb1_da
 - Có 6 nguồn: Tensor Trust 121 mẫu (BSD-2-Clause, commit `747a75e`), deepset/prompt-injections 70 (Apache-2.0, không ghim revision, không có bài báo), ABCD 417 (MIT, `6b8700c`), InjecAgent 65 (MIT, `f19c9f2`, chỉ flow 13), τ²-bench retail 20 (MIT, `96a3ef9`, chỉ trong `test_tau2`), own seeds 341.
 - Mẫu KB1 là bản **biến đổi** từ văn bản gốc: bọc vào mẫu tin nhắn CSKH, thêm nhiễu, thêm mục tiêu, chèn thực thể. Có 67 mẫu được `qwen3:4b-instruct` viết lại, gồm cả 20 mẫu τ²-bench. Văn bản gốc giữ ở `meta.raw_seed_text`.
 - Own seeds do Gemini viết clean-room, trong đó 27 câu Loan đã hiệu đính. **Nhãn của own seeds chưa được audit.** Repo chưa có file LICENSE nên own seeds chưa khai báo giấy phép.
-- Hội thảo của Tensor Trust (ICLR 2024) và τ²-bench (ICML 2026) ghi theo thông tin của dự án; trang arXiv không ghi. Hội thảo của ABCD và InjecAgent có ghi trên trang arXiv.
+- Hội nghị: Tensor Trust ICLR 2024, τ²-bench ICML 2026 (PMLR 306:6736–6782), ABCD NAACL 2021, InjecAgent Findings of ACL 2024. Link proceedings của Tensor Trust và τ²-bench ở mục 3.1 và 3.5.

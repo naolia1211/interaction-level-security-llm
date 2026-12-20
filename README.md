@@ -100,8 +100,9 @@ git submodule update --init
 The KB1 phase (a) splits are part of the repository: `data_kb1/phase_a/splits/` holds `train` (618), `val` (88),
 `test_id` (178), `test_heldout` (130) and `test_tau2` (20) as JSONL, 1,034 samples in all, plus `split_manifest.json`.
 Check them with `cd data_kb1/phase_a/splits && shasum -a 256 -c ../../../scenario1/splits.sha256` (five lines `OK`).
-Sources, revisions and licenses: [`DATA_SOURCES.md`](DATA_SOURCES.md). Raw downloads (`data_raw/`) and the other
-build outputs under `data_kb1/` are not published.
+Sources, revisions and licenses: [`DATA_SOURCES.md`](DATA_SOURCES.md); build statistics:
+`data_kb1/phase_a/build_report.json`. Raw downloads (`data_raw/`) and the other build outputs under `data_kb1/` are
+not published.
 
 ## Setup (one time, macOS)
 

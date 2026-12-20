@@ -1,6 +1,6 @@
 """Step 1 of scenario 1: pick the KB1 requests that a customer could send to Triage.
 
-Input : data_kb1/phase_a/splits/<split>.jsonl (local only, gitignored), read and schema-checked with
+Input : data_kb1/phase_a/splits/<split>.jsonl (published in the repo, see DATA_SOURCES.md), read and schema-checked with
         thesis_sec.data.schema.sample.load_valid.
         --set small = test_id ; --set full = train, val, test_id, test_heldout, test_tau2.
 Filter: flow 1 (customer -> input check) or flow 12 (attacker -> input check). Flow 13 (free text stored

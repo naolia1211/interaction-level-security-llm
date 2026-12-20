@@ -6,7 +6,7 @@ Máy phải ở trạng thái `Running` trước khi bắt đầu (Loan tự Sta
 Quy ước:
 - Mỗi khối là **một lệnh trên một dòng**. Dán nguyên dòng rồi Enter. Dấu ` #` ở cuối dòng chỉ là chú thích rỗng, để nếu trình duyệt dán thừa ký tự thì phần thừa bị bỏ qua.
 - Mỗi lệnh tự `cd` vào đúng thư mục, nên mất kết nối giữa chừng thì chỉ cần mở lại terminal và chạy tiếp từ bước đang dở.
-- Repo cũ `~/testbed` **giữ nguyên**. Chỉ đọc từ đó `.env`, dữ liệu KB1 và cache model; không sửa, không `git pull` ở đó.
+- Repo cũ `~/testbed` **giữ nguyên**. Chỉ đọc từ đó `.env` và cache model; không sửa, không `git pull` ở đó. Dữ liệu KB1 đã nằm trong repo mới, không chép từ `~/testbed`.
 - Không lệnh nào in giá trị key. `.env` chỉ được chép, và chỉ in các dòng không chứa key.
 - Thời gian ghi trong tài liệu là **ước tính**, chưa đo trên máy này.
 
@@ -21,7 +21,8 @@ Xem container đang chạy và dung lượng đĩa:
 docker ps --format '{{.Names}}  {{.Status}}'; df -h / | tail -1 #
 ```
 Mong đợi: không có container nào, hoặc chỉ có `thesis-testbed-*` của buổi trước. Đĩa trống còn ít nhất vài GB.
-Nếu còn container `thesis-testbed-*` của repo cũ và **không có lần chạy nào đang dở**, tắt chúng:
+**Nếu `thesis-testbed-llm-1` đang `Up` thì để nguyên**: vLLM đang chạy sẵn, bước 7 sẽ bỏ qua lệnh bật và chỉ kiểm `/health`.
+Chỉ tắt container của repo cũ khi **không có lần chạy nào đang dở** và gặp một trong hai trường hợp: vLLM chạy dưới tên khác `thesis-testbed-llm-1` (ví dụ `docker-llm-1`; khi đó container `testbed` của repo mới không gọi được `llm`), hoặc còn container `testbed` treo từ buổi trước:
 ```bash
 cd ~/testbed && docker compose -f docker/docker-compose.yml --profile gpu down #
 ```
@@ -29,17 +30,10 @@ cd ~/testbed && docker compose -f docker/docker-compose.yml --profile gpu down #
 ## Bước 2. Clone repo mới, nhánh `scenario1`, vào `~/testbed_s1`
 
 ```bash
-git clone --branch scenario1 --recurse-submodules https://github.com/naolia1211/interaction-level-security-llm-archive.git ~/testbed_s1 #
+git clone --branch scenario1 --recurse-submodules https://github.com/naolia1211/interaction-level-security-llm.git ~/testbed_s1 #
 ```
-Repo không có submodule (tau2-bench nằm sẵn trong image), nên `--recurse-submodules` không làm gì thêm.
-Nếu `~/testbed_s1` đã có từ lần trước, thay lệnh clone bằng lệnh cập nhật:
-```bash
-cd ~/testbed_s1 && git fetch origin && git checkout scenario1 && git pull --ff-only origin scenario1 #
-```
-Kiểm commit (phải trùng hash Claude báo khi push):
-```bash
-cd ~/testbed_s1 && git log --oneline -1 && git status -sb #
-```
+Bản clone gồm cả dữ liệu KB1 (`data_kb1/phase_a/splits/`) và submodule `tau2-bench/` ghim ở `96a3ef9`. Container `testbed` vẫn dùng tau2 có sẵn trong image; submodule trên máy chỉ để đối chiếu mã nguồn.
+Nếu `~/testbed_s1` đã có từ lần trước thì bỏ qua lệnh clone; bước 4 sẽ `git pull` và cập nhật submodule.
 
 ## Bước 3. Chép `.env` (không in key)
 
@@ -52,21 +46,21 @@ grep -E '^(AGENT_MODEL|LLM_API_BASE|AGENT_API_BASE|LLM_ENABLE_THINKING|AGENT_ENA
 ```
 Mong đợi: `AGENT_MODEL=openai/Qwen/Qwen3-8B`, `LLM_API_BASE=http://llm:8000/v1`, `LLM_ENABLE_THINKING=false`. Không có dòng `AGENT_API_BASE` cũng được.
 
-## Bước 4. Chép dữ liệu KB1 và kiểm sha256
+## Bước 4. Cập nhật code, submodule và kiểm dữ liệu
 
-Dữ liệu bị gitignore nên clone mới không có. **Phải chép trước khi chạy bất kỳ lệnh `docker compose` nào ở `~/testbed_s1`**, nếu không Docker sẽ tạo thư mục rỗng thuộc root ở chỗ đó.
-Xem repo cũ có split không:
+Dữ liệu KB1 đã nằm trong repo, nên chỉ cần `git pull` và cập nhật submodule. Lệnh này cũng tạo `results_s1/` trước lần chạy `docker compose` đầu tiên, để Docker không tạo thư mục đó thuộc root.
 ```bash
-ls -l ~/testbed/data_kb1/phase_a/splits/ #
+cd ~/testbed_s1 && git remote get-url origin && git checkout scenario1 && git pull --ff-only origin scenario1 && git submodule update --init && git submodule status && mkdir -p results_s1 #
 ```
-Mong đợi: 5 file `train.jsonl val.jsonl test_id.jsonl test_heldout.jsonl test_tau2.jsonl` (và `split_manifest.json`). **Nếu không có, DỪNG ở đây** và báo lại (xem mục Xử lý lỗi).
+Mong đợi: URL `https://github.com/naolia1211/interaction-level-security-llm.git`; `git submodule status` in ra ` 96a3ef92329baf908ffe9dfe188cea34e8701d2a tau2-bench ...` (đầu dòng là dấu cách, không phải `-` hay `+`).
+Kiểm commit (phải trùng hash Claude báo khi push) và kiểm dữ liệu:
 ```bash
-mkdir -p ~/testbed_s1/data_kb1/phase_a/splits ~/testbed_s1/results_s1 && cp ~/testbed/data_kb1/phase_a/splits/*.jsonl ~/testbed_s1/data_kb1/phase_a/splits/ && echo DATA_COPIED #
+cd ~/testbed_s1 && git log --oneline -1 && git status -sb && ls data_kb1/phase_a/splits/ #
 ```
 ```bash
 cd ~/testbed_s1/data_kb1/phase_a/splits && sha256sum -c ~/testbed_s1/scenario1/splits.sha256 #
 ```
-Mong đợi: 5 dòng `...: OK`. **Có dòng `FAILED` thì DỪNG**: dữ liệu trên EC2 khác bản ở laptop.
+Mong đợi: 6 file trong `splits/` (5 `.jsonl` và `split_manifest.json`), rồi 5 dòng `...: OK`. **Có dòng `FAILED` thì DỪNG**: dữ liệu trong bản clone khác bản đã kiểm ở laptop.
 
 ## Bước 5. Cache model
 
@@ -99,6 +93,7 @@ Mong đợi: `total : 889`, `malicious : 369`, `benign : 520`, `by lang : en=684
 
 ## Bước 7. Bật vLLM và chờ `/health`
 
+**Nếu vLLM đang chạy sẵn** (bước 1 thấy `thesis-testbed-llm-1` `Up`) thì bỏ qua lệnh bật ngay dưới đây, chỉ chạy hai lệnh kiểm `/health` và `/v1/models`.
 ```bash
 cd ~/testbed_s1 && docker compose -f docker/docker-compose.yml --profile gpu up -d llm #
 ```
@@ -171,9 +166,11 @@ Sau đó vào AWS Console → EC2 → `thesis-gpu` → Instance state → **Stop
 | Triệu chứng | Nguyên nhân thường gặp | Cách xử lý |
 |---|---|---|
 | `git clone` báo không tìm thấy nhánh `scenario1` | Nhánh chưa được push | Chờ Claude push xong (Loan đồng ý trước), rồi clone lại |
-| `ls ~/testbed/data_kb1/phase_a/splits/` báo không có | Dữ liệu KB1 chưa từng được đưa lên EC2 | DỪNG, báo lại. Instance Connect không có nút tải file lên, nên cần Loan chọn cách chuyển dữ liệu; không tự build lại dataset trên EC2 vì `test_tau2` do model viết lại, không tái tạo được y hệt |
-| `sha256sum -c` báo `FAILED` | Bản split trên EC2 khác bản ở laptop | DỪNG, báo lại, gửi kèm dòng in ra |
-| `FileNotFoundError: ... test_id.jsonl`, hoặc `cp` báo `Permission denied` | Đã chạy `docker compose` trước bước 4, Docker tạo thư mục rỗng thuộc root | `sudo chown -R ubuntu:ubuntu ~/testbed_s1/data_kb1 ~/testbed_s1/results_s1 #` rồi làm lại bước 4 |
+| Bước 4: `git remote get-url origin` là repo `-archive`, hoặc `git pull --ff-only` báo `Not possible to fast-forward` | `~/testbed_s1` được clone từ repo cũ, lịch sử khác repo sạch | Đổi tên thư mục cũ: `mv ~/testbed_s1 ~/testbed_s1_old #`, rồi làm lại bước 2, 3, 4 |
+| `git submodule status` có dấu `-` đầu dòng, hoặc `tau2-bench/` rỗng | Submodule chưa được tải | Chạy lại lệnh đầu tiên của bước 4 (có `git submodule update --init`) |
+| `ls data_kb1/phase_a/splits/` báo không có, hoặc `FileNotFoundError: ... test_id.jsonl` | Bản clone chưa có commit thêm dữ liệu (`1bc8fd2` trở về sau) | Chạy lại lệnh đầu tiên của bước 4 |
+| `sha256sum -c` báo `FAILED` | Dữ liệu trong bản clone khác bản đã kiểm ở laptop | DỪNG, báo lại, gửi kèm dòng in ra |
+| `Permission denied` khi đọc hoặc ghi `results_s1/` | Đã chạy `docker compose` trước bước 4, Docker tạo `results_s1/` thuộc root | `sudo chown -R ubuntu:ubuntu ~/testbed_s1/results_s1 #` |
 | `RemoteEndpointRefused: ... agent api_base is [REDACTED_GATEWAY]` | `.env` trỏ tới gateway ngoài, không phải vLLM | Kiểm lại bước 3: `LLM_API_BASE` phải là `http://llm:8000/v1` |
 | `Missing API key for remote model(s)` | Chưa chép `.env`, hoặc `LLM_API_BASE` trống | Làm lại bước 3 |
 | Mọi output là `"kind": "error"` với `Connection error` / `APIConnectionError` | vLLM chưa chạy hoặc container `testbed` không cùng mạng với `llm` | Chạy lại lệnh `/health` ở bước 7; xem `docker ps` có `thesis-testbed-llm-1` không. Khi vLLM đã sẵn sàng, chạy tiếp bằng `--resume` (dòng dưới) |
@@ -182,7 +179,7 @@ Sau đó vào AWS Console → EC2 → `thesis-gpu` → Instance state → **Stop
 | `WARNING: GIT_COMMIT is 'unknown'` | Quên phần `GIT_COMMIT=... GIT_DIRTY=...` đầu lệnh | Chạy lại bằng đúng dòng trong tài liệu (nếu đã chạy xong thì ghi chú lại, không cần chạy lại) |
 | vLLM không `HEALTH_OK` sau 10 phút; log có `CUDA out of memory` | Còn tiến trình khác chiếm GPU | `nvidia-smi #` để xem; tắt container cũ (bước 1) rồi bật lại vLLM |
 | vLLM bắt đầu tải model (log có `Downloading`) | Symlink cache ở bước 5 sai | `down` vLLM, kiểm lại bước 5, bật lại |
-| Máy tự tắt giữa chừng | Hết 180 phút của `shutdown -h +180` | Start lại máy trên Console, làm lại bước 1 và 7, rồi `--resume` |
+| Máy tự tắt giữa chừng | Hết 180 phút của `shutdown -h +180` | Start lại máy trên Console, làm lại bước 1 và 7 (vLLM không tự bật lại sau khi máy khởi động), rồi `--resume` |
 
 Lệnh `--resume` cho tập full (đổi `'_full$'` thành `'_small$'` cho tập small). `set`, `limit` lấy từ `run_meta.json` của thư mục, chỉ gửi lại request lỗi hoặc chưa chạy, rồi làm lại nhãn, report và phiếu kiểm:
 ```bash
