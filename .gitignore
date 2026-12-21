@@ -76,3 +76,6 @@ data_kb4/
 # scenario 1 run outputs and manual-check worksheets (local only; they contain request texts)
 results_s1/
 audit/
+
+# ND3 evaluation outputs (local only)
+results_nd3/
