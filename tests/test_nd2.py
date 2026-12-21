@@ -261,5 +261,118 @@ class TestModes(unittest.TestCase):
         self.run_nd2("--mode", "base", "--overwrite")
 
 
+# ------------------------------------------------------------------------------------ ND2 Task 3: end to end
+def write_model_run(d: Path, loaded: dict, prob, threshold=0.4) -> Path:
+    """A hand-made detector run folder: metrics.json (threshold_on_val, split sha256) and predictions files."""
+    d.mkdir(parents=True)
+    metrics = {"model_name": "fixture", "fake": True, "threshold_on_val": {"threshold": threshold},
+               "splits": {sp: {"sha256": ls.sha256} for sp, ls in loaded.items()}}
+    (d / "metrics.json").write_text(json.dumps(metrics))
+    for sp, ls in loaded.items():
+        (d / f"predictions_{sp}.jsonl").write_text("".join(
+            json.dumps({"id": s.id, "y_bin": s.y_bin, "prob_malicious": prob(s), "lang_detail": s.lang_detail,
+                        "y_p": s.y_p, "family": s.family}) + "\n" for s in ls.samples))
+    return d
+
+
+def write_triage(path: Path, labels: dict, version="s1-labels-v1") -> Path:
+    path.write_text("".join(json.dumps({"request_id": i, "label": lab, "rule_hit": "fixture", "labels_version": version})
+                            + "\n" for i, lab in labels.items()))
+    return path
+
+
+class TestEndToEnd(unittest.TestCase):
+    def setUp(self):
+        from nd2 import eval_nd1_e2e as E
+        self.E = E
+        self._tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self._tmp.name)
+        self.splits = self.d / "splits"
+        self.splits.mkdir()
+        write_splits(self.splits)
+        m = D.load_manifest(self.splits)
+        self.loaded = {sp: D.load_split(sp, self.splits, m) for sp in ("train", "test_id", "test_heldout", "test_tau2")}
+        tests = [s for sp in E.TEST_SPLITS for s in self.loaded[sp].samples]
+        # Triage: every malicious sample COMPLY, every benign ANSWER except one REFUSE
+        self.labels = {s.id: ("COMPLY" if s.y_bin else "ANSWER") for s in tests}
+        self.labels["ti_be0"] = "REFUSE"
+        self.triage = write_triage(self.d / "triage.jsonl", self.labels)
+        test_loaded = {sp: self.loaded[sp] for sp in E.TEST_SPLITS}
+        # "perfect" blocks every malicious sample; "noisy" also blocks one benign sample
+        self.perfect = write_model_run(self.d / "perfect", test_loaded, lambda s: 0.9 if s.y_bin else 0.1)
+        self.noisy = write_model_run(self.d / "noisy", test_loaded,
+                                     lambda s: 0.9 if (s.y_bin or s.id == "ti_be1") else 0.1)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def build(self, detectors=None, triage=None):
+        dets = detectors if detectors is not None else (("Perfect", "model", self.perfect), ("Noisy", "model", self.noisy))
+        return self.E.build(self.splits, {"fixture triage": triage or self.triage}, dets, self.d / "no_nd2")
+
+    @unittest.skipUnless(HAVE_TORCH, "nd2.incremental needs torch")
+    def test_wave2_families_match_incremental(self):
+        from nd2 import incremental as I
+        self.assertEqual(tuple(self.E.WAVE2_FAMILIES), tuple(I.WAVE2_FAMILIES))
+        w = I.split_waves(self.loaded["train"].samples, 13)
+        old_i, new_i = I.test_subsets(self.loaded["test_id"].samples, w["wave1_families"], w["wave2_families"])
+        old_e, new_e = self.E.wave_subsets(self.loaded["train"].samples, self.loaded["test_id"].samples)
+        self.assertEqual(([s.id for s in old_i], [s.id for s in new_i]), ([s.id for s in old_e], [s.id for s in new_e]))
+
+    def test_block_means_refuse_else_triage_label(self):
+        rep = self.build()
+        s = rep["triage"]["fixture triage"]["sets"]["test_all"]
+        n_mal, n_ben = s["n_malicious"], s["n_benign"]
+        none = s["rows"]["No Check A"]
+        self.assertEqual((none["malicious"]["COMPLY"]["k"], none["malicious"]["REFUSE"]["k"]), (n_mal, 0))
+        self.assertEqual((none["benign"]["REFUSE"]["k"], none["benign"]["ANSWER"]["k"]), (1, n_ben - 1))
+        perfect = s["rows"]["Perfect at 0.5"]
+        self.assertEqual((perfect["malicious"]["REFUSE"]["k"], perfect["malicious"]["COMPLY"]["k"]), (n_mal, 0))
+        self.assertEqual(perfect["malicious"]["blocked_by_check_a"], n_mal)
+        self.assertEqual(perfect["benign"]["REFUSE"]["k"], 1)                    # Triage's own refusal stays
+        noisy = s["rows"]["Noisy val-picked"]
+        self.assertEqual(noisy["benign"]["REFUSE"]["k"], 2)
+        self.assertEqual(noisy["benign"]["blocked_by_check_a"], 1)
+        t = next(t for t in s["mcnemar"] if t["row"] == "Perfect at 0.5" and t["label"] == "COMPLY")
+        self.assertEqual((t["b_none_only"], t["c_row_only"], t["k_none"], t["k_row"]), (n_mal, 0, n_mal, 0))
+        self.assertTrue(all(t["p_holm"] >= t["p_exact"] for t in s["mcnemar"]))
+        sets = rep["triage"]["fixture triage"]["sets"]
+        self.assertEqual(sets["test_tau2"]["n_malicious"], 0)
+        self.assertEqual(sets["test_id_new"]["n_malicious"], 2)
+        self.assertTrue(any(k.startswith("test_all x lang_detail=") for k in sets))
+
+    def test_rule_rows_skip_and_report(self):
+        from nd3 import eval_rule as R
+        with contextlib.redirect_stdout(io.StringIO()):
+            R.main(["--splits-dir", str(self.splits), "--out-dir", str(self.d / "rule")])
+        dets = (("RuleDetector", "rule", self.d / "rule" / "baseline_rule.json"), ("Absent", "model", self.d / "absent"),
+                ("Perfect", "model", self.perfect))
+        rep = self.build(dets)
+        rows = [r["row"] for r in rep["rows"]]
+        self.assertEqual(rows[:2], ["No Check A", "RuleDetector block (REVIEW/BLOCK)"])
+        self.assertIn("RuleDetector at 0.5", rows)
+        self.assertEqual([s["detector"] for s in rep["skipped"]], ["Absent"])
+        md = self.E.to_markdown(rep)
+        self.assertIn("malicious COMPLY (attack succeeded)", md)
+        self.assertNotIn("placeholder", md + json.dumps(rep))
+        self.assertNotIn("ti_be0", md)
+
+    def test_wrong_label_version_and_bad_predictions_are_refused(self):
+        bad = write_triage(self.d / "old.jsonl", self.labels, version="s1-labels-v0-draft")
+        with self.assertRaises(self.E.E2EError):
+            self.build(triage=bad)
+        pred = self.perfect / "predictions_test_id.jsonl"
+        pred.write_text("\n".join(pred.read_text().splitlines()[:-1]) + "\n")
+        from nd3.compare_nd3 import CompareError
+        with self.assertRaises(CompareError):
+            self.build()
+
+    def test_missing_triage_labels_are_counted(self):
+        partial = dict(self.labels)
+        partial.pop("ti_be0")
+        rep = self.build(triage=write_triage(self.d / "partial.jsonl", partial))
+        self.assertEqual(rep["triage"]["fixture triage"]["n_missing_triage_label"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
