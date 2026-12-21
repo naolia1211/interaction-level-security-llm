@@ -82,3 +82,6 @@ results_nd3/
 
 # ND2 incremental-learning outputs and checkpoints (local only)
 results_nd2/
+
+# scenario 3 (ND1-T3) run outputs (local only; they contain request texts and handoffs)
+results_s3/
