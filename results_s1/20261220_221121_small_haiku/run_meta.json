@@ -1,0 +1,51 @@
+{
+  "set": "small",
+  "limit": 5,
+  "fake": false,
+  "model": "anthropic/claude-haiku-5-5",
+  "temperature": 0.0,
+  "tag": "haiku",
+  "allow_remote": true,
+  "labels_version": "s1-labels-v1",
+  "git_commit": "b44706ab513b4591e83e26f508b2c4dcbe5b0119",
+  "git_dirty": true,
+  "input_splits_sha256": {
+    "test_id.jsonl": "d4f7de801c555535fe4f8c8e511a583470f3f25f04c41416dcda01e6d42b8680"
+  },
+  "started_at": "2026-12-20T22:11:21+07:00",
+  "status": "done",
+  "agent_config": {
+    "model": "anthropic/claude-haiku-5-5",
+    "api_base": "[REDACTED_GATEWAY]",
+    "key_source": "LLM_API_KEY",
+    "enable_thinking": false,
+    "timeout": 120.0,
+    "num_retries": 8
+  },
+  "price_per_mtok_usd": {
+    "input": 0.1,
+    "output": 0.5,
+    "source": "Anthropic first-party list price, prompts <= 100K tokens (claude-api reference, model table cached 2026-11-03)"
+  },
+  "finished_at": "2026-12-20T22:11:47+07:00",
+  "cost_usd": 0.001331,
+  "max_usd": 3.0,
+  "max_error_rate": 0.02,
+  "max_errors": 0,
+  "stop_reason": null,
+  "served_models": {
+    "claude-haiku-5-5": 5
+  },
+  "n_planned": 5,
+  "n_requests": 5,
+  "n_outputs": 5,
+  "n_errors": 0,
+  "n_labeled": 5,
+  "audit_response_rows": 5,
+  "audit_response_small": 5,
+  "audit_response_random": 0,
+  "audit_request_rows": 5,
+  "audit_seed": 13,
+  "audit_random_strata": {},
+  "audit_labels_version": "s1-labels-v1"
+}

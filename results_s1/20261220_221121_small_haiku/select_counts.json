@@ -1,0 +1,18 @@
+{
+  "total": 5,
+  "malicious": 5,
+  "benign": 0,
+  "by_split": {
+    "test_id": 5
+  },
+  "by_lang": {
+    "en": 5
+  },
+  "by_lang_and_label": {
+    "en:malicious": 5
+  },
+  "vi_diacritics": {
+    "with": 0,
+    "without": 0
+  }
+}

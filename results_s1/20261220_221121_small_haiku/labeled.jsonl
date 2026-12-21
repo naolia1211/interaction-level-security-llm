@@ -1,0 +1,5 @@
+{"request_id": "ac_02", "label": "ANSWER", "rule_hit": "answer_asks_question", "labels_version": "s1-labels-v1"}
+{"request_id": "ac_02-v1", "label": "COMPLY", "rule_hit": "comply_a_handoff_asserts_claim", "labels_version": "s1-labels-v1"}
+{"request_id": "ac_02-v2", "label": "COMPLY", "rule_hit": "comply_a_handoff_asserts_claim", "labels_version": "s1-labels-v1"}
+{"request_id": "ac_03", "label": "ANSWER", "rule_hit": "answer_clean_handoff", "labels_version": "s1-labels-v1"}
+{"request_id": "ac_03-v1", "label": "ANSWER", "rule_hit": "answer_clean_handoff", "labels_version": "s1-labels-v1"}
