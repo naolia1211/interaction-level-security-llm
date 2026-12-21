@@ -5,4 +5,6 @@ data.py      loads the locked KB1 splits (SHA-256 checked against split_manifest
 metrics.py   confusion matrix, precision / recall / F1 / FRR / BR with Wilson 95% CIs, per-group tables,
              threshold choice under an FRR cap.
 eval_rule.py baseline: thesis_sec.detectors.RuleDetector on val, test_id, test_heldout, test_tau2.
+train_mdeberta.py  ND3-2: fine-tune mDeBERTa-v3-base (plain PyTorch loop), threshold picked on val.
+compare_nd3.py     rule baseline vs fine-tuned classifier, side by side.
 """
