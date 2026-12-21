@@ -79,3 +79,6 @@ audit/
 
 # ND3 evaluation outputs (local only)
 results_nd3/
+
+# ND2 incremental-learning outputs and checkpoints (local only)
+results_nd2/
