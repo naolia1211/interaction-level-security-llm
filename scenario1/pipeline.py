@@ -1,12 +1,12 @@
 """Scenario 1 end to end: select -> run_triage -> label -> report -> audit worksheets.
 
-Input : --set small|full (which KB1 splits), --fake (FakeTriage, no model call) or a real model from
+Input : --set small|full (which KB1 splits), --lang all|en|vi|mixed (one language only), --fake (FakeTriage, no model call) or a real model from
         llm_config (AGENT_MODEL / --model, read from testbed/.env like scripts/run_baseline.py; real mode
         only calls a local / Docker-internal endpoint unless --allow-remote, which needs --max-usd; see
         run_triage.TriageClient and scenario1/cost.py). --max-error-rate stops a run with too many failed calls.
 Output: a new folder results_s1/<timestamp>_<set>[_<tag>]/ (real) or results_s1/<timestamp>_<set>[_<tag>]_fake/
         (gitignored; it holds request texts) with
-          run_meta.json        set, limit, model, temperature, labels version, git commit, input split
+          run_meta.json        set, lang, limit, model, temperature, labels version, git commit, input split
                                sha256, start / end time, counts of requests, outputs, errors, labels;
                                API cost (cost_usd, max_usd, price) and stop_reason when a guard stopped it
           select_counts.json   counts from step 1
@@ -16,7 +16,8 @@ Output: a new folder results_s1/<timestamp>_<set>[_<tag>]/ (real) or results_s1/
           audit_response.csv   manual-check worksheet of responses (scenario1/audit.py)
           audit_request.csv    manual-check worksheet of request labels, split test_id
         A new run never reuses a folder. --resume <run folder> continues one: finished outputs are kept,
-        failed calls and missing requests are sent again, then steps 3-5 are redone on everything.
+        failed calls and missing requests are sent again, then steps 3-5 are redone on everything. A run on
+        other splits than the default needs the same --splits-dir again (checked by SHA-256).
 
 Run from testbed/:  python -m scenario1.pipeline --set small --fake
 """
@@ -59,10 +60,10 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
         splits_dir: Path = s1_select.DEFAULT_SPLITS_DIR, model: Optional[str] = None,
         limit: Optional[int] = None, triage=None, resume_dir: Optional[Path] = None,
         allow_remote: bool = False, max_usd: Optional[float] = None, max_error_rate: Optional[float] = None,
-        tag: Optional[str] = None) -> Path:
+        tag: Optional[str] = None, lang: Optional[str] = None) -> Path:
     """Run all steps and return the run folder. `triage` lets tests inject any object with .run() and .model.
-    With resume_dir, set / limit / fake / tag come from its run_meta.json; a different --set or model is
-    refused. max_usd caps the cost of the whole run folder, outputs kept from earlier attempts included."""
+    With resume_dir, set / lang / limit / fake / tag come from its run_meta.json; a different --set, --lang,
+    model or split content is refused. limit counts after the language filter. max_usd caps the cost of the whole run folder, outputs kept from earlier attempts included."""
     from thesis_sec import llm_config
 
     meta: dict = {}
@@ -71,10 +72,17 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
         meta = json.loads((out_dir / "run_meta.json").read_text(encoding="utf-8"))
         if set_name and set_name != meta["set"]:
             raise ValueError(f"--set {set_name} but {out_dir} is a --set {meta['set']} run")
-        set_name, limit, fake = meta["set"], meta["limit"], meta["fake"]
+        run_lang = meta.get("lang", "all")                    # runs made before --lang have no such field
+        if lang and lang != run_lang:
+            raise ValueError(f"--lang {lang} but {out_dir} is a --lang {run_lang} run")
+        set_name, lang, limit, fake = meta["set"], run_lang, meta["limit"], meta["fake"]
         tag = meta.get("tag")
+        # other splits would drop the finished outputs from outputs.jsonl
+        if meta.get("input_splits_sha256", {}) != s1_select.split_hashes(set_name, splits_dir):
+            raise ValueError(f"{splits_dir} does not hold the splits {out_dir} was run on; pass the same --splits-dir")
+    lang = lang or "all"
 
-    requests = s1_select.select(set_name, splits_dir)
+    requests = s1_select.select(set_name, splits_dir, lang)
     if limit:
         requests = requests[:limit]
     counts = s1_select.counts(requests)
@@ -93,6 +101,7 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
         out_dir.mkdir(parents=True)
         meta = {
             "set": set_name,
+            "lang": lang,
             "limit": limit,
             "fake": fake,
             "model": model_name,
@@ -162,8 +171,9 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
     if guard.stopped:
         print(f"[stop] run stopped early ({guard.stopped}); see run_meta.json", file=sys.stderr, flush=True)
     if n_err:
+        other = "" if Path(splits_dir) == s1_select.DEFAULT_SPLITS_DIR else f" --splits-dir {splits_dir}"
         print(f"[warn] {n_err} calls failed (not labeled). Continue with: "
-              f"python -B -m scenario1.pipeline --resume {out_dir}", file=sys.stderr, flush=True)
+              f"python -B -m scenario1.pipeline --resume {out_dir}{other}", file=sys.stderr, flush=True)
     print(f"[done] {out_dir}", flush=True)
     return out_dir
 
@@ -171,6 +181,7 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description="Scenario 1: one request -> Triage's first output -> label -> tables")
     ap.add_argument("--set", choices=sorted(s1_select.SETS), default=None, help="default: small (new run)")
+    ap.add_argument("--lang", choices=s1_select.LANGS, default=None, help="only this language; default: all (new run)")
     ap.add_argument("--fake", action="store_true", help="use FakeTriage (no model call)")
     ap.add_argument("--model", default=None, help="real run only: overrides AGENT_MODEL")
     ap.add_argument("--limit", type=int, default=None, help="only the first N requests")
@@ -203,7 +214,8 @@ def main(argv=None) -> None:
         triage = TriageClient(model=a.model, allow_remote=a.allow_remote)
         check_priced(ap, triage)
     run(set_name, fake, a.out_root, a.splits_dir, a.model, a.limit, triage=triage, resume_dir=a.resume,
-        allow_remote=a.allow_remote, max_usd=a.max_usd, max_error_rate=a.max_error_rate, tag=a.tag)
+        allow_remote=a.allow_remote, max_usd=a.max_usd, max_error_rate=a.max_error_rate, tag=a.tag,
+        lang=a.lang)
 
 
 if __name__ == "__main__":

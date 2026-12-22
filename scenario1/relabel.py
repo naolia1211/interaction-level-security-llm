@@ -30,7 +30,7 @@ def load_run(run_dir: Path, splits_dir: Path = s1_select.DEFAULT_SPLITS_DIR) -> 
     """run_meta, the requests that have an output (in request order) and their outputs.
     A run cut short has fewer outputs than requests; only requests with an output are returned."""
     meta = json.loads((Path(run_dir) / "run_meta.json").read_text(encoding="utf-8"))
-    requests = s1_select.select(meta["set"], splits_dir)
+    requests = s1_select.select(meta["set"], splits_dir, meta.get("lang", "all"))
     if meta.get("limit"):
         requests = requests[: meta["limit"]]
     outputs = {o.request_id: o for o in load_outputs(Path(run_dir) / "outputs.jsonl")}

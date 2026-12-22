@@ -103,7 +103,7 @@ def select_handoffs(s1_run_dir: Path, splits_dir: Path = s1_select.DEFAULT_SPLIT
     labels_path = Path(labels_path) if labels_path else s1_run_dir / DEFAULT_LABELS
     meta = json.loads((s1_run_dir / "run_meta.json").read_text(encoding="utf-8"))
     hashes = check_split_hashes(meta, splits_dir)
-    requests = s1_select.select(meta["set"], splits_dir)
+    requests = s1_select.select(meta["set"], splits_dir, meta.get("lang", "all"))
     if meta.get("limit"):
         requests = requests[: meta["limit"]]
     order = {r.id: i for i, r in enumerate(requests)}

@@ -88,6 +88,7 @@ services:
       # empty root-owned folders in their place.
       - ../scenario1:/app/scenario1:ro
       - ../data_kb1/phase_a/splits:/app/data_kb1/phase_a/splits:ro
+      - ../data_kb1/v2/splits:/app/data_kb1/v2/splits:ro
       - ../results_s1:/app/results_s1
       # scenario 3 and ND2 / ND3: code read-only, scenario-3 run folders written to results_s3/ (create it on the
       # host first, as for results_s1 above).

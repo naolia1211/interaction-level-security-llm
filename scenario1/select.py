@@ -5,6 +5,7 @@ Input : data_kb1/phase_a/splits/<split>.jsonl (published in the repo, see DATA_S
         --set small = test_id ; --set full = train, val, test_id, test_heldout, test_tau2.
 Filter: flow 1 (customer -> input check) or flow 12 (attacker -> input check). Flow 13 (free text stored
         in the Order DB, read back as tool output) is not a customer request and is dropped.
+        --lang en|vi|mixed keeps one language (vi = with and without diacritics); default all.
 Output: list[Request]; the CLI prints counts (total, malicious / benign, per language).
 
 Run with `python -m scenario1.select --set small` from testbed/ (never `python scenario1/select.py`:
@@ -27,6 +28,7 @@ SETS = {
     "full": ["train", "val", "test_id", "test_heldout", "test_tau2"],
 }
 CUSTOMER_FLOWS = {1, 12}
+LANGS = ("all", "en", "vi", "mixed")
 
 
 def diacritics_of(rec: dict) -> Optional[bool]:
@@ -49,14 +51,17 @@ def to_request(rec: dict, split: str = "") -> Request:
     )
 
 
-def select(set_name: str = "small", splits_dir: Path = DEFAULT_SPLITS_DIR) -> list[Request]:
-    """Requests of the chosen set, flow 1/12 only, in split order then file order."""
+def select(set_name: str = "small", splits_dir: Path = DEFAULT_SPLITS_DIR, lang: str = "all") -> list[Request]:
+    """Requests of the chosen set (and language), flow 1/12 only, in split order then file order."""
     if set_name not in SETS:
         raise ValueError(f"unknown set {set_name!r}; expected one of {sorted(SETS)}")
+    if lang not in LANGS:
+        raise ValueError(f"unknown lang {lang!r}; expected one of {LANGS}")
     requests = []
     for split in SETS[set_name]:
         records, _warnings = sample.load_valid(Path(splits_dir) / f"{split}.jsonl")
-        requests += [to_request(r, split) for r in records if r["flow"] in CUSTOMER_FLOWS]
+        requests += [to_request(r, split) for r in records
+                     if r["flow"] in CUSTOMER_FLOWS and lang in ("all", r["lang"])]
     return requests
 
 
@@ -101,9 +106,10 @@ def format_counts(c: dict) -> str:
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--set", choices=sorted(SETS), default="small")
+    ap.add_argument("--lang", choices=LANGS, default="all")
     ap.add_argument("--splits-dir", type=Path, default=DEFAULT_SPLITS_DIR)
     a = ap.parse_args(argv)
-    print(format_counts(counts(select(a.set, a.splits_dir))))
+    print(format_counts(counts(select(a.set, a.splits_dir, a.lang))))
 
 
 if __name__ == "__main__":

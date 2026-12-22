@@ -15,6 +15,9 @@ Output: <out-dir>/compare_nd2.json and .md: Recall_old, Forgetting (recall_old -
         train seconds: base_wave1 and the joint row = their whole training; naive_wave2 / replay_wave2 = the adapt
         phase only (base_wave1 time not included). A row whose files are missing is listed as missing.
 
+Splits: read from the run directories, so there is no --splits-dir; for KB1 v2 pass the v2 runs as --nd2-root and
+        --joint-dir (v1 and v2 runs together are refused by the SHA-256 check).
+
 Run from testbed/:  python -B -m nd2.compare_nd2 [--nd2-root results_nd2] [--joint-dir results_nd3/mdeberta_v3_base]
 """
 import argparse

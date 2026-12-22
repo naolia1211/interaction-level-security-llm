@@ -185,6 +185,23 @@ class TestSelect(unittest.TestCase):
         with self.assertRaises(ValueError):
             s1_select.select("medium", self.splits)
 
+    def test_lang_filter(self):
+        ids = lambda lang: [r.id for r in s1_select.select("full", self.splits, lang)]      # noqa: E731
+        self.assertEqual(ids("vi"), ["fx-b2", "fx-m2"])                       # with and without diacritics
+        self.assertEqual(ids("mixed"), ["fx-m5"])
+        self.assertEqual(len(ids("en")), 5)
+        self.assertEqual(ids("all"), [r.id for r in s1_select.select("full", self.splits)])
+        with self.assertRaises(ValueError):
+            ids("fr")
+
+    def test_kb1_v2_has_726_vietnamese_requests(self):
+        d = s1_select.ROOT / "data_kb1" / "v2" / "splits"
+        if not (d / "split_manifest.json").is_file():
+            self.skipTest("KB1 v2 splits not present")
+        c = s1_select.counts(s1_select.select("full", d, "vi"))
+        self.assertEqual((c["total"], c["malicious"], c["benign"]), (726, 361, 365))
+        self.assertEqual(c["vi_diacritics"], {"with": 492, "without": 234})
+
     def test_split_hashes_name_every_file_of_the_set(self):
         h = s1_select.split_hashes("full", self.splits)
         self.assertEqual(set(h), {f"{s}.jsonl" for s in s1_select.SETS["full"]})
@@ -564,6 +581,51 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(json.loads((run_dir / "report.json").read_text())["n_labeled"], 3)
             self.assertEqual(json.loads((run_dir / "run_meta.json").read_text())["limit"], 3)
 
+    def test_lang_run_is_recorded_resumed_and_read_back(self):
+        with tempfile.TemporaryDirectory() as t:
+            splits, out_root = self._splits(t), Path(t) / "out"
+            with contextlib.redirect_stdout(io.StringIO()):
+                s1_pipeline.main(["--set", "full", "--lang", "vi", "--limit", "1", "--fake", "--splits-dir", str(splits),
+                                  "--out-root", str(out_root)])
+            (run_dir,) = list(out_root.iterdir())
+            meta = json.loads((run_dir / "run_meta.json").read_text())
+            self.assertEqual((meta["lang"], meta["n_requests"]), ("vi", 1))
+            self.assertIn("- lang: vi", (run_dir / "report.md").read_text())
+            before = (run_dir / "outputs.jsonl").read_text()
+            with contextlib.redirect_stdout(io.StringIO()):
+                s1_pipeline.run(None, True, out_root, splits, resume_dir=run_dir)        # lang comes from run_meta
+            self.assertEqual((run_dir / "outputs.jsonl").read_text(), before)
+            # --limit counts after the filter: the first Vietnamese request, not the first request overall
+            self.assertEqual([r.id for r in s1_relabel.load_run(run_dir, splits)[1]], ["fx-b2"])
+            with self.assertRaises(ValueError):
+                s1_pipeline.run(None, True, out_root, splits, resume_dir=run_dir, lang="en")
+
+    def test_run_without_a_lang_field_is_read_as_all(self):
+        with tempfile.TemporaryDirectory() as t:
+            splits = self._splits(t)
+            with contextlib.redirect_stdout(io.StringIO()):
+                run_dir = s1_pipeline.run("small", True, Path(t) / "out", splits)
+            meta = json.loads((run_dir / "run_meta.json").read_text())
+            self.assertEqual(meta.pop("lang", None), "all")
+            (run_dir / "run_meta.json").write_text(json.dumps(meta))                     # a run made before --lang
+            self.assertEqual(len(s1_relabel.load_run(run_dir, splits)[1]), 4)
+            with contextlib.redirect_stdout(io.StringIO()):
+                s1_pipeline.run(None, True, Path(t) / "out", splits, resume_dir=run_dir)
+
+    def test_resume_with_other_splits_is_refused_and_keeps_the_outputs(self):
+        with tempfile.TemporaryDirectory() as t:
+            splits = self._splits(t)
+            with contextlib.redirect_stdout(io.StringIO()):
+                run_dir = s1_pipeline.run("small", True, Path(t) / "out", splits)
+            before = (run_dir / "outputs.jsonl").read_bytes()
+            other = Path(t) / "other"
+            other.mkdir()
+            write_splits(other)
+            (other / "test_id.jsonl").write_text(json.dumps(make_benign("fx-z", text="fixture other", flow=1)) + "\n")
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "splits-dir"):
+                s1_pipeline.run(None, True, Path(t) / "out", other, resume_dir=run_dir)
+            self.assertEqual((run_dir / "outputs.jsonl").read_bytes(), before)
+
     def test_resume_refuses_another_set(self):
         with tempfile.TemporaryDirectory() as t:
             splits = self._splits(t)
@@ -788,6 +850,18 @@ class TestCompare(unittest.TestCase):
         self.assertEqual(mcnemar_exact(3, 3), 1.0)
         self.assertAlmostEqual(mcnemar_exact(0, 6), 2 / 64)
         self.assertAlmostEqual(mcnemar_exact(9, 1), 22 / 1024)
+
+    def test_runs_of_different_lang_are_not_compared(self):
+        from scenario1 import compare as s1_compare
+        with tempfile.TemporaryDirectory() as t:
+            splits = write_splits(Path(t))
+            with contextlib.redirect_stdout(io.StringIO()):
+                a, b, c = (s1_pipeline.run("full", True, Path(t) / n, splits, lang=lang)
+                           for n, lang in (("a", "vi"), ("b", "vi"), ("c", "all")))
+            self.assertEqual(s1_compare.build(a, b, splits)["excluded"],
+                             {"not_labeled_in_a": 0, "not_labeled_in_b": 0, "not_in_both": 0})
+            with self.assertRaises(ValueError):
+                s1_compare.build(a, c, splits)
 
     def test_paired_tables_tests_and_exclusions(self):
         from scenario1 import compare as s1_compare

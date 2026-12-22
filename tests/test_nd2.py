@@ -137,6 +137,26 @@ class TestWaveSplit(unittest.TestCase):
         self.assertIsNone(self.I.forgetting(None, 0.8))
         self.assertIsNone(self.I.forgetting(0.5, None))
 
+    def test_generic_harm_is_a_wave1_family(self):
+        fams = WAVE1 + WAVE2 + ("generic_harm",)
+        with tempfile.TemporaryDirectory() as t:
+            write_splits(Path(t), {**FIXTURE, "train": benign_rows("tr", 8, 4, 6) + mal_rows("tr", 2, fams),
+                                   "test_id": benign_rows("ti", 2, 1, 1) + mal_rows("ti", 1, fams)})
+            data = self.I.build_data(Path(t), 42, 0.30)
+        self.assertIn("generic_harm", data["waves"]["wave1_families"])
+        self.assertEqual(data["waves"]["wave2_families"], sorted(WAVE2))
+        self.assertIn("generic_harm", {s.family for s in data["test_id_old"]})
+        self.assertNotIn("generic_harm", {s.family for s in data["test_id_new"]})
+
+    def test_real_kb1_v2_waves(self):
+        d = D.ROOT / "data_kb1" / "v2" / "splits"
+        if not (d / D.MANIFEST_NAME).is_file():
+            self.skipTest("KB1 v2 splits not present")
+        w = self.I.build_data(d, 42, 0.30)["waves"]
+        mal = lambda ss: sum(s.y_bin for s in ss)                           # noqa: E731
+        self.assertEqual((mal(w["wave1"]), mal(w["wave2"])), (908, 54))      # Wave 2 = the same 54 samples as in v1
+        self.assertEqual(sum(s.family == "generic_harm" for s in w["wave1"]), 228)
+
     def test_real_kb1_counts(self):
         if not (D.DEFAULT_SPLITS_DIR / D.MANIFEST_NAME).is_file():
             self.skipTest("KB1 splits not present")

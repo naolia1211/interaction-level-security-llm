@@ -78,7 +78,10 @@ def build(run_a: Path, run_b: Path, splits_dir: Path = s1_select.DEFAULT_SPLITS_
     meta_b, req_b, lab_b = labels_of(run_b, splits_dir)
     if meta_a["set"] != meta_b["set"]:
         raise ValueError(f"run A is set {meta_a['set']}, run B is set {meta_b['set']}")
-    every = s1_select.select(meta_a["set"], splits_dir)
+    lang = meta_a.get("lang", "all")
+    if lang != meta_b.get("lang", "all"):
+        raise ValueError(f"run A is lang {lang}, run B is lang {meta_b.get('lang', 'all')}")
+    every = s1_select.select(meta_a["set"], splits_dir, lang)
     common = [r for r in every if r.id in lab_a and r.id in lab_b]
     excluded = {
         "not_labeled_in_a": sum(r.id not in lab_a for r in every),

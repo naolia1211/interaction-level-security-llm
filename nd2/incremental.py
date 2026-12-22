@@ -1,9 +1,12 @@
-"""ND2: incremental learning of the binary Check A classifier (benign vs malicious) on KB1 phase (a), flows 1 / 12.
+"""ND2: incremental learning of the binary Check A classifier (benign vs malicious) on KB1, flows 1 / 12.
 
+Splits : --splits-dir, default data_kb1/phase_a/splits (v1); data_kb1/v2/splits for KB1 v2. Give each its own
+         --output-root (e.g. results_nd2/v2). --device defaults to cpu; pass --device cuda on a GPU.
 Data   : nd3.data.load_split for train, val, test_id, test_heldout, test_tau2 (SHA-256 checked, flow 1 / 12 only;
          the model sees `text`, the label is `y_bin`; `flow` is not a field of Sample).
 Waves  : only `train` is split; test_id, test_heldout and test_tau2 are never touched by the split.
-         Wave 2 malicious = families WAVE2_FAMILIES; Wave 1 malicious = every other malicious family of train.
+         Wave 2 malicious = families WAVE2_FAMILIES; Wave 1 malicious = every other malicious family of train
+         (in KB1 v2 that includes generic_harm and obfuscation, so Wave 2 stays the same 54 samples as in v1).
          Benign train samples are split by stratum (family, lang_detail) with the same share as the malicious
          split (n_mal_wave1 / n_mal_train), largest-remainder allocation after a seeded shuffle, so both waves
          keep about the same malicious share.
