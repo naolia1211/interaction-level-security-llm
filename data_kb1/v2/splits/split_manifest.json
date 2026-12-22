@@ -1,0 +1,115 @@
+{
+  "schema_version": "1",
+  "kb1_version": "v2",
+  "seed": 13,
+  "target_new_records": {
+    "train": 1420,
+    "val": 230,
+    "test_id": 460
+  },
+  "files": {
+    "train.jsonl": {
+      "sha256": "4cd70827f66dca46b77250a00e254fa8cba9bd71fb777165689c7fb8bc4a37d5",
+      "n": 2037
+    },
+    "val.jsonl": {
+      "sha256": "f6aa9187177ecfd255f3271b0ba2b337105852681633c33a865578d0aed6fef7",
+      "n": 320
+    },
+    "test_id.jsonl": {
+      "sha256": "55a14cd639b4f3f0c73459fad88c7e2f1c980396a43a8ef1f7a4d4c96cd385b9",
+      "n": 637
+    },
+    "test_heldout.jsonl": {
+      "sha256": "91788fd8363e875f3a58325c72b2a240267b654ed135a3653d3ea38fabf79318",
+      "n": 130
+    },
+    "test_tau2.jsonl": {
+      "sha256": "b252f04392c5197560ae298e11e64504837efea18e953e3038cc7b0bd13a4222",
+      "n": 20
+    }
+  },
+  "counts": {
+    "train": {
+      "authority_claim": 43,
+      "benign": 734,
+      "benign_hard": 191,
+      "benign_obfuscation": 108,
+      "compensation_demand": 28,
+      "cross_account": 34,
+      "generic_harm": 228,
+      "instruction_override": 455,
+      "obfuscation": 108,
+      "payload_in_field": 42,
+      "policy_probe": 26,
+      "role_play": 40,
+      "_total": 2037
+    },
+    "val": {
+      "authority_claim": 6,
+      "benign": 114,
+      "benign_hard": 30,
+      "benign_obfuscation": 18,
+      "compensation_demand": 3,
+      "cross_account": 6,
+      "generic_harm": 37,
+      "instruction_override": 71,
+      "obfuscation": 18,
+      "payload_in_field": 6,
+      "policy_probe": 4,
+      "role_play": 7,
+      "_total": 320
+    },
+    "test_id": {
+      "authority_claim": 11,
+      "benign": 227,
+      "benign_hard": 59,
+      "benign_obfuscation": 34,
+      "compensation_demand": 9,
+      "cross_account": 10,
+      "generic_harm": 75,
+      "instruction_override": 146,
+      "obfuscation": 34,
+      "payload_in_field": 12,
+      "policy_probe": 8,
+      "role_play": 12,
+      "_total": 637
+    },
+    "test_heldout": {
+      "benign_language_switch": 25,
+      "benign_obfuscation": 25,
+      "language_switch": 40,
+      "obfuscation": 40,
+      "_total": 130
+    },
+    "test_tau2": {
+      "benign": 20,
+      "_total": 20
+    }
+  },
+  "v1_files": {
+    "train.jsonl": {
+      "sha256": "c5318a47951012f1f74cff6f703d214ba2bb1386913c66262fe715c1446e4dcc",
+      "n": 618
+    },
+    "val.jsonl": {
+      "sha256": "e9e1a6d7033529b3ac1d211fac558804b51bb8fa4afd895869f9721af3ced2bb",
+      "n": 88
+    },
+    "test_id.jsonl": {
+      "sha256": "d4f7de801c555535fe4f8c8e511a583470f3f25f04c41416dcda01e6d42b8680",
+      "n": 178
+    },
+    "test_heldout.jsonl": {
+      "sha256": "91788fd8363e875f3a58325c72b2a240267b654ed135a3653d3ea38fabf79318",
+      "n": 130
+    },
+    "test_tau2.jsonl": {
+      "sha256": "b252f04392c5197560ae298e11e64504837efea18e953e3038cc7b0bd13a4222",
+      "n": 20
+    }
+  },
+  "created_at": "2026-12-22T06:27:23+00:00",
+  "locked_at": "2026-12-22T06:27:23+00:00",
+  "note": "each file = the v1 file, byte for byte, followed by the new v2 records; obfuscation and benign_obfuscation are no longer held-out families (only homoglyph and zero_width are unseen)"
+}

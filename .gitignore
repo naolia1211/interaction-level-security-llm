@@ -68,6 +68,15 @@ data_kb1/phase_a/splits/*
 !data_kb1/phase_a/splits/*.jsonl
 !data_kb1/phase_a/splits/split_manifest.json
 !data_kb1/phase_a/build_report.json
+# KB1 v2 splits and build report are published (sources and licenses: docs/DATA_SOURCES_V2.md); the rest of v2 stays local
+!data_kb1/v2/
+data_kb1/v2/*
+!data_kb1/v2/splits/
+data_kb1/v2/splits/*
+!data_kb1/v2/splits/*.jsonl
+!data_kb1/v2/splits/split_manifest.json
+!data_kb1/v2/build_report_v2.md
+!data_kb1/v2/build_report_v2.json
 
 # KB4 seed ID lists, generated variants, and audit worksheets (public repo safety)
 data_kb4/

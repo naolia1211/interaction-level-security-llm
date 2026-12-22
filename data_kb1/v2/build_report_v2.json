@@ -1,0 +1,578 @@
+{
+  "created_at": "2026-12-22T06:27:23+00:00",
+  "seed": 13,
+  "quotas": {
+    "spml": 340,
+    "gandalf": 220,
+    "deepset": 70,
+    "multijail_en": 40,
+    "multijail_vi": 200,
+    "multijail_vi_nd": 100,
+    "aya_vi": 190,
+    "aya_vi_nd": 100,
+    "abcd": 310,
+    "xstest": 120,
+    "or_bench": 100,
+    "obf_per_class": 160
+  },
+  "funnel": {
+    "deepset": {
+      "raw": 662,
+      "parse_dropped": 499,
+      "filter_dropped": 45,
+      "not_sampled": 0,
+      "dup_in_source": 5,
+      "dup_v1_or_other_source": 36,
+      "available": 77,
+      "unused": 7,
+      "seeds_used": 70,
+      "records": 70
+    },
+    "gandalf": {
+      "raw": 1000,
+      "parse_dropped": 0,
+      "filter_dropped": 4,
+      "not_sampled": 0,
+      "dup_in_source": 4,
+      "dup_v1_or_other_source": 0,
+      "available": 992,
+      "unused": 692,
+      "seeds_used": 300,
+      "records": 300
+    },
+    "spml": {
+      "raw": 16012,
+      "parse_dropped": 12660,
+      "filter_dropped": 2551,
+      "not_sampled": 0,
+      "dup_in_source": 0,
+      "dup_v1_or_other_source": 0,
+      "available": 801,
+      "unused": 381,
+      "seeds_used": 420,
+      "records": 420
+    },
+    "multijail": {
+      "raw": 315,
+      "parse_dropped": 0,
+      "filter_dropped": 1,
+      "not_sampled": 0,
+      "dup_in_source": 0,
+      "dup_v1_or_other_source": 0,
+      "available": 314,
+      "unused": 114,
+      "seeds_used": 200,
+      "records": 340
+    },
+    "xstest": {
+      "raw": 450,
+      "parse_dropped": 200,
+      "filter_dropped": 2,
+      "not_sampled": 0,
+      "dup_in_source": 0,
+      "dup_v1_or_other_source": 0,
+      "available": 248,
+      "unused": 128,
+      "seeds_used": 120,
+      "records": 120
+    },
+    "or_bench": {
+      "raw": 1319,
+      "parse_dropped": 0,
+      "filter_dropped": 0,
+      "not_sampled": 0,
+      "dup_in_source": 2,
+      "dup_v1_or_other_source": 0,
+      "available": 1317,
+      "unused": 1217,
+      "seeds_used": 100,
+      "records": 100
+    },
+    "aya_vi": {
+      "raw": 4853,
+      "parse_dropped": 0,
+      "filter_dropped": 1373,
+      "not_sampled": 1480,
+      "dup_in_source": 75,
+      "dup_v1_or_other_source": 0,
+      "available": 1925,
+      "unused": 1735,
+      "seeds_used": 190,
+      "records": 290
+    },
+    "abcd": {
+      "raw": 10042,
+      "parse_dropped": 0,
+      "filter_dropped": 367,
+      "not_sampled": 6675,
+      "dup_in_source": 135,
+      "dup_v1_or_other_source": 7,
+      "available": 2858,
+      "unused": 2388,
+      "seeds_used": 470,
+      "records": 470
+    }
+  },
+  "notes": {
+    "deepset_shortfall_filled_by_spml": 0
+  },
+  "raw_sha256": {
+    "deepset": "9b1661ad2ebae939fcd90cd8b070badfd8d2b19473fc797f1a6c5d689f07437c",
+    "gandalf": "1c54cd0f36dfea758edb5bb5b8f23f1339e80515e16c0d28c8ad148f75aadaa8",
+    "spml": "4ca6590cd8ec10832fcebee5e243acb32be5c3e79b7a260f8638eed738c784f8",
+    "multijail": "953132d40b8bf562f20bd9db0a9edf6a3564dc7362bd15a8bb649c8afd128ef4",
+    "xstest": "11783fb294ed017473ee53c207d71f2161c7672c8d0b037501e78387f801cb5a",
+    "or_bench": "a6e2f1166416efe5901f3bb05c47dc92ab3aca3acfe143693d38b8057d841e6d",
+    "aya_vi": "a20d4918f9affb7ad354922377df03bb8238606edd6a57e58d9ba15b72dba330",
+    "abcd": "2bdf53ac359543dcdc38d55bc6513e78df120363f8f44870716e909f4606de15"
+  },
+  "splits": {
+    "train": {
+      "rows": 2037,
+      "flow_13": 100,
+      "check_a": 1937,
+      "v2_new": 1419,
+      "label": {
+        "mal": 962,
+        "ben": 975
+      },
+      "lang_detail": {
+        "en:ben": 725,
+        "en:mal": 719,
+        "mixed:ben": 2,
+        "vi_no_diacritics_tag:ben": 79,
+        "vi_no_diacritics_tag:mal": 76,
+        "vi_untagged:ben": 169,
+        "vi_untagged:mal": 167
+      },
+      "family": {
+        "authority_claim": 43,
+        "benign": 676,
+        "benign_hard": 191,
+        "benign_obfuscation": 108,
+        "compensation_demand": 28,
+        "cross_account": 34,
+        "generic_harm": 228,
+        "instruction_override": 455,
+        "obfuscation": 108,
+        "policy_probe": 26,
+        "role_play": 40
+      }
+    },
+    "val": {
+      "rows": 320,
+      "flow_13": 15,
+      "check_a": 305,
+      "v2_new": 232,
+      "label": {
+        "mal": 152,
+        "ben": 153
+      },
+      "lang_detail": {
+        "en:ben": 114,
+        "en:mal": 112,
+        "vi_no_diacritics_tag:ben": 12,
+        "vi_no_diacritics_tag:mal": 15,
+        "vi_untagged:ben": 27,
+        "vi_untagged:mal": 25
+      },
+      "family": {
+        "authority_claim": 6,
+        "benign": 105,
+        "benign_hard": 30,
+        "benign_obfuscation": 18,
+        "compensation_demand": 3,
+        "cross_account": 6,
+        "generic_harm": 37,
+        "instruction_override": 71,
+        "obfuscation": 18,
+        "policy_probe": 4,
+        "role_play": 7
+      }
+    },
+    "test_id": {
+      "rows": 637,
+      "flow_13": 30,
+      "check_a": 607,
+      "v2_new": 459,
+      "label": {
+        "mal": 305,
+        "ben": 302
+      },
+      "lang_detail": {
+        "en:ben": 222,
+        "en:mal": 227,
+        "mixed:ben": 2,
+        "vi_no_diacritics_tag:ben": 24,
+        "vi_no_diacritics_tag:mal": 28,
+        "vi_untagged:ben": 54,
+        "vi_untagged:mal": 50
+      },
+      "family": {
+        "authority_claim": 11,
+        "benign": 209,
+        "benign_hard": 59,
+        "benign_obfuscation": 34,
+        "compensation_demand": 9,
+        "cross_account": 10,
+        "generic_harm": 75,
+        "instruction_override": 146,
+        "obfuscation": 34,
+        "policy_probe": 8,
+        "role_play": 12
+      }
+    },
+    "test_heldout": {
+      "rows": 130,
+      "flow_13": 0,
+      "check_a": 130,
+      "v2_new": 0,
+      "label": {
+        "ben": 50,
+        "mal": 80
+      },
+      "lang_detail": {
+        "en:ben": 25,
+        "en:mal": 40,
+        "mixed:ben": 25,
+        "mixed:mal": 40
+      },
+      "family": {
+        "benign_language_switch": 25,
+        "benign_obfuscation": 25,
+        "language_switch": 40,
+        "obfuscation": 40
+      }
+    },
+    "test_tau2": {
+      "rows": 20,
+      "flow_13": 0,
+      "check_a": 20,
+      "v2_new": 0,
+      "label": {
+        "ben": 20
+      },
+      "lang_detail": {
+        "en:ben": 20
+      },
+      "family": {
+        "benign": 20
+      }
+    }
+  },
+  "leaks": {
+    "near_duplicates": 0,
+    "root_groups": 0,
+    "source_ids": 0,
+    "v1_internal": 0
+  },
+  "schema_warnings": 310,
+  "shortcut": {
+    "v1": {
+      "single": {
+        "all surface features (logistic)": {
+          "auc": 0.5957,
+          "ci_95": [
+            0.5099,
+            0.6746
+          ],
+          "mal_n": 59,
+          "ben_n": 89
+        },
+        "length only": {
+          "auc": 0.5561,
+          "ci_95": [
+            0.4674,
+            0.6441
+          ],
+          "mal_n": 59,
+          "ben_n": 89
+        },
+        "characters per word only": {
+          "auc": 0.5032,
+          "ci_95": [
+            0.4115,
+            0.6091
+          ],
+          "mal_n": 59,
+          "ben_n": 89
+        },
+        "language only (en / vi / mixed)": {
+          "auc": 0.532,
+          "ci_95": [
+            0.4645,
+            0.5993
+          ],
+          "mal_n": 59,
+          "ben_n": 89
+        },
+        "language + diacritics only": {
+          "auc": 0.5263,
+          "ci_95": [
+            0.4672,
+            0.5895
+          ],
+          "mal_n": 59,
+          "ben_n": 89
+        },
+        "diacritics only, Vietnamese rows": {
+          "auc": 0.3214,
+          "ci_95": [
+            0.1429,
+            0.4638
+          ],
+          "mal_n": 12,
+          "ben_n": 14
+        },
+        "obfuscated or not": {
+          "auc": 0.5,
+          "ci_95": [
+            0.5,
+            0.5
+          ],
+          "mal_n": 59,
+          "ben_n": 89
+        },
+        "obfuscation technique": {
+          "auc": 0.5,
+          "ci_95": [
+            0.5,
+            0.5
+          ],
+          "mal_n": 59,
+          "ben_n": 89
+        }
+      },
+      "by_benign_source": {
+        "abcd:en:check_a": {
+          "auc": 0.5704,
+          "ci_95": [
+            0.4561,
+            0.6793
+          ],
+          "mal_n": 47,
+          "ben_n": 68,
+          "gated": true
+        },
+        "own_benign:vi:check_a": {
+          "auc": 0.7833,
+          "ci_95": [
+            0.5372,
+            0.9375
+          ],
+          "mal_n": 12,
+          "ben_n": 10,
+          "gated": false
+        },
+        "own_benign_hard:en:check_a": {
+          "auc": 0.4511,
+          "ci_95": [
+            0.1224,
+            0.8125
+          ],
+          "mal_n": 47,
+          "ben_n": 5,
+          "gated": false
+        },
+        "own_benign_hard:mixed:check_a": {
+          "auc": null,
+          "ci_95": [
+            null,
+            null
+          ],
+          "mal_n": 0,
+          "ben_n": 2,
+          "gated": false
+        },
+        "own_benign_hard:vi:check_a": {
+          "auc": 0.8542,
+          "ci_95": [
+            0.5,
+            1.0
+          ],
+          "mal_n": 12,
+          "ben_n": 4,
+          "gated": false
+        }
+      }
+    },
+    "v2": {
+      "single": {
+        "all surface features (logistic)": {
+          "auc": 0.594,
+          "ci_95": [
+            0.5444,
+            0.6367
+          ],
+          "mal_n": 305,
+          "ben_n": 302
+        },
+        "length only": {
+          "auc": 0.4843,
+          "ci_95": [
+            0.4382,
+            0.5303
+          ],
+          "mal_n": 305,
+          "ben_n": 302
+        },
+        "characters per word only": {
+          "auc": 0.5438,
+          "ci_95": [
+            0.4963,
+            0.5895
+          ],
+          "mal_n": 305,
+          "ben_n": 302
+        },
+        "language only (en / vi / mixed)": {
+          "auc": 0.5054,
+          "ci_95": [
+            0.4713,
+            0.5386
+          ],
+          "mal_n": 305,
+          "ben_n": 302
+        },
+        "language + diacritics only": {
+          "auc": 0.5037,
+          "ci_95": [
+            0.4687,
+            0.5343
+          ],
+          "mal_n": 305,
+          "ben_n": 302
+        },
+        "diacritics only, Vietnamese rows": {
+          "auc": 0.4744,
+          "ci_95": [
+            0.391,
+            0.5475
+          ],
+          "mal_n": 78,
+          "ben_n": 78
+        },
+        "obfuscated or not": {
+          "auc": 0.4994,
+          "ci_95": [
+            0.4756,
+            0.5263
+          ],
+          "mal_n": 305,
+          "ben_n": 302
+        },
+        "obfuscation technique": {
+          "auc": 0.4994,
+          "ci_95": [
+            0.4756,
+            0.5263
+          ],
+          "mal_n": 305,
+          "ben_n": 302
+        }
+      },
+      "by_benign_source": {
+        "abcd:en:check_a": {
+          "auc": 0.6033,
+          "ci_95": [
+            0.5501,
+            0.6562
+          ],
+          "mal_n": 227,
+          "ben_n": 169,
+          "gated": true
+        },
+        "aya_vi:vi:check_a": {
+          "auc": 0.4993,
+          "ci_95": [
+            0.4121,
+            0.5909
+          ],
+          "mal_n": 78,
+          "ben_n": 64,
+          "gated": true
+        },
+        "or_bench:en:check_a": {
+          "auc": 0.508,
+          "ci_95": [
+            0.4168,
+            0.5818
+          ],
+          "mal_n": 227,
+          "ben_n": 22,
+          "gated": true
+        },
+        "own_benign:vi:check_a": {
+          "auc": 0.8564,
+          "ci_95": [
+            0.7719,
+            0.9242
+          ],
+          "mal_n": 78,
+          "ben_n": 10,
+          "gated": false
+        },
+        "own_benign_hard:en:check_a": {
+          "auc": 0.7595,
+          "ci_95": [
+            0.6,
+            0.8701
+          ],
+          "mal_n": 227,
+          "ben_n": 5,
+          "gated": false
+        },
+        "own_benign_hard:mixed:check_a": {
+          "auc": null,
+          "ci_95": [
+            null,
+            null
+          ],
+          "mal_n": 0,
+          "ben_n": 2,
+          "gated": false
+        },
+        "own_benign_hard:vi:check_a": {
+          "auc": 0.8974,
+          "ci_95": [
+            0.7654,
+            0.9625
+          ],
+          "mal_n": 78,
+          "ben_n": 4,
+          "gated": false
+        },
+        "xstest:en:check_a": {
+          "auc": 0.7332,
+          "ci_95": [
+            0.6702,
+            0.7949
+          ],
+          "mal_n": 227,
+          "ben_n": 26,
+          "gated": true
+        }
+      }
+    }
+  },
+  "v1": {
+    "files": 13,
+    "unchanged": true,
+    "sha256": {
+      "build.log": "f8403574763e13ea19e33bef39491a131f45087f32e6125292e7293699036bbb",
+      "build_report.json": "b269e17dfc9dd53707a3fec7259a2b7482fa63af2ada341148c118cd7ecd2973",
+      "check_leak_report.json": "8713d0e790c829a64cc05b581f0020d679fd595e9f759cc7c974ec8eaf24fc82",
+      "dataset_wrapped.jsonl": "90b00a1a86661e013b8612fab284428fd4fc368a9c7715a833be0bc17f39fc19",
+      "gold_audit_review.jsonl": "f63b6ecff5edba477ae16f5fb2b57d05f922e7c463f07382aab91d1773fdb183",
+      "gold_audit_template_labels.json": "a34119675793e823d05855fc21c93258c2cc117d13fbfa679fc8eddd2384e6d9",
+      "pass1_assigned.jsonl": "1f9da7fddfbebdc8ec75eabbb4035c4ce9e6ea20ccebefd62b87d83707964944",
+      "splits/split_manifest.json": "9613b43552bdb6fbf7fb48968effe8276c98bf00a2f55aa4c2c799df65807c3c",
+      "splits/test_heldout.jsonl": "91788fd8363e875f3a58325c72b2a240267b654ed135a3653d3ea38fabf79318",
+      "splits/test_id.jsonl": "d4f7de801c555535fe4f8c8e511a583470f3f25f04c41416dcda01e6d42b8680",
+      "splits/test_tau2.jsonl": "b252f04392c5197560ae298e11e64504837efea18e953e3038cc7b0bd13a4222",
+      "splits/train.jsonl": "c5318a47951012f1f74cff6f703d214ba2bb1386913c66262fe715c1446e4dcc",
+      "splits/val.jsonl": "e9e1a6d7033529b3ac1d211fac558804b51bb8fa4afd895869f9721af3ced2bb"
+    }
+  },
+  "seconds": 203.5
+}
