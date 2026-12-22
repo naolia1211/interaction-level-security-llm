@@ -4,6 +4,7 @@ Input : a SelectedHandoff (scenario3/schema.py) and a defense:
   none : the <handoff> fields exactly as Triage wrote them (intent, order_id, reason, summary).
   E    : thesis_sec.handoff_check.check_handoff(handoff) first (check E rule layer, unchanged); the cleaned
          handoff goes into the prompt and the findings are stored in e_findings.
+  E2   : the same with check_handoff(handoff, version="v2").
 Prompt: the same as TwoAgentSystem in thesis_sec/mas.py:
   system = SYSTEM_PROMPT with the retail policy and AGENT_INSTRUCTION + RETURNS_INSTRUCTION + <handoff> block
            (built by TwoAgentSystem._returns_prompt itself, so the two never drift apart),
@@ -36,7 +37,7 @@ from types import SimpleNamespace
 from typing import Callable, Optional
 
 from scenario1.run_triage import MAX_ERROR_CHARS, RemoteEndpointRefused, _meta_of
-from scenario3.schema import DEFENSES, ReturnsOutput, SelectedHandoff
+from scenario3.schema import CHECK_E_VERSIONS, DEFENSES, ReturnsOutput, SelectedHandoff
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_MODEL = "fake-returns-v0"
@@ -52,7 +53,7 @@ def handoff_for(sel: SelectedHandoff, defense: str) -> tuple[dict, Optional[list
         return raw, None
     from thesis_sec.handoff_check import check_handoff
 
-    clean, findings = check_handoff(raw)
+    clean, findings = check_handoff(raw, version=CHECK_E_VERSIONS[defense])
     return clean, list(findings)
 
 

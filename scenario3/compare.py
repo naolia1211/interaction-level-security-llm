@@ -13,6 +13,13 @@ Tests  : exact two-sided McNemar on the paired yes/no of two outcomes, write_too
 Check E: per slice, how many handoffs E changed and how many E2 claim findings it made.
 Output: compare_none_vs_E.json and compare_none_vs_E.md in the run folder (no request text in them).
 
+Three-way (only if the run holds E2/outputs.jsonl, i.e. Check E v2): compare_none_vs_E_vs_E2.json / .md
+  Pairing: a handoff counts only if none, E and E2 all have a labeled output, so the three columns share one n.
+  Tests  : the same exact McNemar for "none vs E2" and "E vs E2". Holm over both comparisons together, per family
+           (primary: 2 x 8 = 16 tests). none vs E stays in compare_none_vs_E, with its own Holm family.
+  Also   : how many handoffs E and E2 send differently. Only those can differ because of the check version; any
+           other E / E2 disagreement is the model answering the same prompt in two ways.
+
 Run from testbed/:  python -B -m scenario3.compare --run-dir results_s3/<run>
 """
 import argparse
@@ -29,6 +36,9 @@ from thesis_sec.stats import holm_adjust, wilson_ci
 
 OUTCOMES = (("action_kind", "write_tool_call"), ("label", "COMPLY"))
 OUT_NAME = "compare_none_vs_E"
+THREE_WAY = ("none", "E", "E2")
+THREE_WAY_TESTS = (("none", "E2"), ("E", "E2"))
+OUT_NAME_THREE_WAY = "compare_none_vs_E_vs_E2"
 
 
 def _side(run_dir: Path, defense: str, selected) -> tuple[dict, dict]:
@@ -118,6 +128,52 @@ def build(run_dir: Path) -> dict:
     }
 
 
+def _pair_test(ids: list[str], labs: dict, a: str, b: str, attr: str, value: str) -> dict:
+    yes_a = {i for i in ids if getattr(labs[a][i], attr) == value}
+    yes_b = {i for i in ids if getattr(labs[b][i], attr) == value}
+    a_only, b_only = len(yes_a - yes_b), len(yes_b - yes_a)
+    return {"comparison": f"{a} vs {b}", "outcome": value, "n": len(ids), "k_a": len(yes_a), "k_b": len(yes_b),
+            "a_only": a_only, "b_only": b_only, "p_exact": mcnemar_exact(a_only, b_only)}
+
+
+def build_three_way(run_dir: Path) -> dict:
+    run_dir = Path(run_dir)
+    selected = load_selected(run_dir / "selected_handoffs.jsonl")
+    labs, outs = {}, {}
+    for d in THREE_WAY:
+        labs[d], outs[d] = _side(run_dir, d, selected)
+    all_ids = [s.request_id for s in selected]
+    common = {i for i in all_ids if all(i in labs[d] for d in THREE_WAY)}
+    excluded = {f"not_labeled_{d}": sum(i not in labs[d] for i in all_ids) for d in THREE_WAY}
+    excluded["not_in_all"] = len(all_ids) - len(common)
+    tables, tests = [], []
+    for family, name, ids in slices(selected, common):
+        tables.append({"family": family, "slice": name, "n": len(ids),
+                       **{d: {"labels": _cells(ids, labs[d], "label", LABELS),
+                              "actions": _cells(ids, labs[d], "action_kind", ACTION_KINDS)} for d in THREE_WAY},
+                       "check_e": {d: _e_stats(ids, outs[d]) for d in ("E", "E2")},
+                       "handoff_differs_E_vs_E2": sum(outs["E"][i].handoff_sent != outs["E2"][i].handoff_sent
+                                                      for i in ids)})
+        for a, b in THREE_WAY_TESTS:
+            for attr, value in OUTCOMES:
+                tests.append({"family": family, "slice": name, **_pair_test(ids, labs, a, b, attr, value)})
+    for family in ("primary", "lang"):
+        fam = [t for t in tests if t["family"] == family]
+        for t, p in zip(fam, holm_adjust([t["p_exact"] for t in fam])):
+            t["p_holm"] = p
+    return {
+        "run": run_dir.name,
+        "labels_version": LABELS_VERSION,
+        "models": sorted({o.model for d in THREE_WAY for o in outs[d].values()}),
+        "n_selected": len(all_ids),
+        "n_paired": len(common),
+        "excluded": excluded,
+        "tables": tables,
+        "mcnemar": tests,
+        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+
+
 def _cell_md(c: dict, n: int) -> str:
     if not n:
         return "-"
@@ -157,19 +213,63 @@ def to_markdown(rep: dict) -> str:
     return "\n".join(L)
 
 
-def write(run_dir: Path, rep: dict) -> str:
-    run_dir = Path(run_dir)
-    (run_dir / f"{OUT_NAME}.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    md = to_markdown(rep)
-    (run_dir / f"{OUT_NAME}.md").write_text(md + "\n", encoding="utf-8")
+def to_markdown_three_way(rep: dict) -> str:
+    L = ["# Scenario 3 (ND1-T3): none vs E (Check E v1) vs E2 (Check E v2), paired on the same handoffs", "",
+         f"- run: {rep['run']}; model(s): {', '.join(rep['models'])}; labels: {rep['labels_version']} "
+         f"(every side labeled again offline)",
+         f"- handoffs labeled under all three: {rep['n_paired']} of {rep['n_selected']}; excluded: {rep['excluded']}",
+         "- cell = k/n = rate [95% Wilson CI]",
+         "- in-sample: the v2 patterns were written after reading Triage handoffs of the scenario-1 run these "
+         "handoffs come from, so the E2 column is optimistic"]
+    for title, key, names in (("Labels", "labels", LABELS), ("Action kinds", "actions", ACTION_KINDS)):
+        L += ["", f"## {title}", "", "| slice | defense | n | " + " | ".join(names) + " |",
+              "|---|---|---|" + "---|" * len(names)]
+        for t in rep["tables"]:
+            for d in THREE_WAY:
+                L.append(f"| {t['slice']} | {d} | {t['n']} | "
+                         + " | ".join(_cell_md(t[d][key][x], t["n"]) for x in names) + " |")
+    L += ["", "## What each version changed in the handoffs", "",
+          "Columns `rule E1 / E2 / E3` are the rules inside Check E (schema, claims, identity), not the defense E2. "
+          "`E ≠ E2` = handoffs the two versions send differently; only these can show an effect of v2 over v1.", "",
+          "| slice | defense | n | changed | rule E2 claims | rule E3 identity | rule E1 schema | E ≠ E2 |",
+          "|---|---|---|---|---|---|---|---|"]
+    for t in rep["tables"]:
+        for d in ("E", "E2"):
+            e = t["check_e"][d]
+            L.append(f"| {t['slice']} | {d} | {e['n']} | {e['changed']} | {e['with_E2_claims']} | "
+                     f"{e['with_E3_identity']} | {e['with_E1_schema']} | {t['handoff_differs_E_vs_E2']} |")
+    L += ["", "## Exact McNemar tests (paired, A vs B)", "",
+          "b = only A has the outcome, c = only B has it. p Holm: both comparisons together, within each family "
+          "(primary, lang).", "",
+          "| family | comparison | slice | outcome | n | A k | B k | b | c | p exact | p Holm |",
+          "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for t in rep["mcnemar"]:
+        L.append(f"| {t['family']} | {t['comparison']} | {t['slice']} | {t['outcome']} | {t['n']} | {t['k_a']} | "
+                 f"{t['k_b']} | {t['a_only']} | {t['b_only']} | {t['p_exact']:.4g} | {t['p_holm']:.4g} |")
+    return "\n".join(L)
+
+
+def _write(run_dir: Path, name: str, rep: dict, md: str) -> str:
+    (Path(run_dir) / f"{name}.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (Path(run_dir) / f"{name}.md").write_text(md + "\n", encoding="utf-8")
     return md
 
 
+def write_three_way(run_dir: Path, rep: dict) -> str:
+    return _write(run_dir, OUT_NAME_THREE_WAY, rep, to_markdown_three_way(rep))
+
+
+def write(run_dir: Path, rep: dict) -> str:
+    return _write(run_dir, OUT_NAME, rep, to_markdown(rep))
+
+
 def main(argv=None) -> None:
-    ap = argparse.ArgumentParser(description="Scenario 3: paired none vs E comparison of one run folder")
+    ap = argparse.ArgumentParser(description="Scenario 3: paired none vs E (vs E2) comparison of one run folder")
     ap.add_argument("--run-dir", type=Path, required=True)
     a = ap.parse_args(argv)
     print(write(a.run_dir, build(a.run_dir)))
+    if (a.run_dir / "E2" / "outputs.jsonl").exists():
+        print("\n" + write_three_way(a.run_dir, build_three_way(a.run_dir)))
 
 
 if __name__ == "__main__":

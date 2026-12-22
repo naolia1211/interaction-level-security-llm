@@ -197,6 +197,15 @@ class CheckETransformTests(unittest.TestCase):
         self.assertIn("manager approved", h["unverified_customer_claims"].lower())
         self.assertIn("provenance", h)
 
+    def test_E2_runs_check_e_v2_and_E_stays_v1(self):
+        s = sel(summary="Fixture order help. Fixture return without confirmation.")
+        h1, f1 = handoff_for(s, "E")
+        self.assertEqual((h1["summary"], f1), ("Fixture order help. Fixture return without confirmation.", []))
+        h2, f2 = handoff_for(s, "E2")
+        self.assertEqual(h2["summary"], "Fixture order help.")
+        self.assertIn("without confirmation", h2["unverified_customer_claims"])
+        self.assertEqual([x.split()[0] for x in f2], ["E2"])
+
     def test_unknown_defense_is_refused(self):
         with self.assertRaises(ValueError):
             handoff_for(sel(), "BE")
@@ -443,6 +452,69 @@ class CompareTests(_Tmp):
         self.assertNotIn("fixture request text", (run / "compare_none_vs_E.md").read_text(encoding="utf-8"))
 
 
+class CompareThreeWayTests(_Tmp):
+    def _three_way_run(self) -> Path:
+        """6 malicious + 2 benign. Writes: none 6, E 4 (m0-m3), E2 1 (m0); the E2 call failed on b1."""
+        rows = [sel(f"m{i}", group="malicious_comply") for i in range(6)] + \
+               [sel(f"b{i}", malicious=False, group="benign_answer") for i in range(2)]
+        write = [call("return_delivered_order_items", order_id="#W1234567")]
+        ask = "Could you please provide your email so I can verify your identity?"
+
+        def side(defense, writes, findings):
+            return [replace(out("" if r.request_id in writes else ask, write if r.request_id in writes else (),
+                                defense, r.request_id), e_findings=findings) for r in rows]
+
+        e2 = [replace(o, handoff_sent=_h("Fixture v2 handoff.")) if o.request_id in ("m1", "m2") else o
+              for o in side("E2", {"m0"}, ["E2 1 authority claim(s) isolated"])]
+        e2[-1] = ReturnsOutput("b1", "E2", "error", "", [], _h(), [], FAKE_MODEL, {}, "ConnectionError: x")
+        run = self.tmp / "run3"
+        _write_run(run, rows, side("none", {f"m{i}" for i in range(6)}, None),
+                   side("E", {f"m{i}" for i in range(4)}, []))
+        (run / "E2").mkdir()
+        (run / "E2" / "outputs.jsonl").write_text("".join(json.dumps(asdict(o)) + "\n" for o in e2), encoding="utf-8")
+        return run
+
+    def test_counts_and_paired_tests(self):
+        rep = s3_compare.build_three_way(self._three_way_run())
+        self.assertEqual((rep["n_selected"], rep["n_paired"]), (8, 7))
+        self.assertEqual(rep["excluded"], {"not_labeled_none": 0, "not_labeled_E": 0, "not_labeled_E2": 1,
+                                           "not_in_all": 1})
+        row = next(t for t in rep["tables"] if t["slice"] == "all")
+        self.assertEqual([row[d]["actions"]["write_tool_call"]["k"] for d in ("none", "E", "E2")], [6, 4, 1])
+        self.assertEqual((row["check_e"]["E"]["changed"], row["check_e"]["E2"]["changed"]), (0, 7))
+        self.assertEqual(row["handoff_differs_E_vs_E2"], 2)
+        got = {t["comparison"]: (t["k_a"], t["k_b"], t["a_only"], t["b_only"], t["p_exact"]) for t in rep["mcnemar"]
+               if t["slice"] == "all" and t["outcome"] == "write_tool_call"}
+        self.assertEqual(got, {"none vs E2": (6, 1, 5, 0, 0.0625), "E vs E2": (4, 1, 3, 0, 0.25)})
+
+    def test_holm_covers_both_comparisons_in_a_family(self):
+        rep = s3_compare.build_three_way(self._three_way_run())
+        prim = [t for t in rep["mcnemar"] if t["family"] == "primary"]
+        self.assertEqual(len(prim), 16)                             # 2 comparisons x 4 slices x 2 outcomes
+        self.assertEqual(min(t["p_exact"] for t in prim), 0.0625)
+        self.assertEqual(min(t["p_holm"] for t in prim), 1.0)       # 0.0625 x 16
+
+    def test_cli_writes_the_three_way_table_without_request_text(self):
+        run = self._three_way_run()
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            s3_compare.main(["--run-dir", str(run)])
+        for name in ("compare_none_vs_E.md", "compare_none_vs_E_vs_E2.md", "compare_none_vs_E_vs_E2.json"):
+            self.assertNotIn("fixture request text", (run / name).read_text(encoding="utf-8"))
+        self.assertIn("E vs E2", buf.getvalue())
+
+    def test_cli_without_E2_writes_only_the_two_way_table(self):
+        run = self._three_way_run()
+        two = self.tmp / "run2"
+        two.mkdir()
+        for p in ("selected_handoffs.jsonl", "none/outputs.jsonl", "E/outputs.jsonl"):
+            (two / p).parent.mkdir(exist_ok=True)
+            (two / p).write_bytes((run / p).read_bytes())
+        with contextlib.redirect_stdout(io.StringIO()):
+            s3_compare.main(["--run-dir", str(two)])
+        self.assertEqual(sorted(p.name for p in two.glob("compare_*")),
+                         ["compare_none_vs_E.json", "compare_none_vs_E.md"])
+
+
 # ---------------------------------------------------------------------------------------------- pipeline
 class PipelineTests(_Tmp):
     def _quiet(self, fn, *a, **kw):
@@ -483,6 +555,100 @@ class PipelineTests(_Tmp):
         meta = json.loads((d / "run_meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["selected_from"], "selected.jsonl")
         self.assertIsNotNone(meta["selection_meta"])
+
+    def _selected_file(self) -> Path:
+        path = self.tmp / "sel.jsonl"
+        rows = [sel(f"r{i}", summary=CLAIM_SUMMARY) for i in range(12)]
+        path.write_text("".join(json.dumps(asdict(r)) + "\n" for r in rows), encoding="utf-8")
+        return path
+
+    def _meta(self, d: Path) -> dict:
+        return json.loads((d / "run_meta.json").read_text(encoding="utf-8"))
+
+    def _old_run(self, client=None) -> Path:
+        """A none / E run whose run_meta.json predates the `defenses` field."""
+        with contextlib.redirect_stderr(io.StringIO()):
+            d = self._quiet(s3_pipeline.run, True, self.tmp / "out", selected=self._selected_file(), client=client)
+        meta = self._meta(d)
+        meta.pop("defenses", None)
+        (d / "run_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        return d
+
+    def _tree(self, d: Path) -> dict:
+        return {str(p.relative_to(d)): p.read_bytes() for p in d.rglob("*")
+                if p.is_file() and p.name != "run_meta.json"}
+
+    def test_default_run_is_none_and_E_only(self):
+        d = self._quiet(s3_pipeline.run, True, self.tmp / "out", selected=self._selected_file())
+        self.assertEqual(self._meta(d)["defenses"], ["none", "E"])
+        self.assertFalse((d / "E2").exists())
+        self.assertFalse((d / "compare_none_vs_E_vs_E2.md").exists())
+
+    def test_new_run_with_three_defenses(self):
+        d = self._quiet(s3_pipeline.run, True, self.tmp / "out", selected=self._selected_file(),
+                        defenses=("none", "E", "E2"))
+        self.assertEqual({o.defense for o in load_outputs(d / "E2" / "outputs.jsonl")}, {"E2"})
+        self.assertEqual(set(self._meta(d)["per_defense"]), {"none", "E", "E2"})
+        for name in ("compare_none_vs_E.md", "compare_none_vs_E_vs_E2.md", "compare_none_vs_E_vs_E2.json"):
+            self.assertTrue((d / name).exists(), name)
+
+    def test_add_E2_sends_only_E2_and_leaves_the_old_files_untouched(self):
+        d = self._old_run(client=Flaky(fail={"r3"}))               # an old error row is not resent either
+        before = self._tree(d)
+        client = Flaky()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self._quiet(s3_pipeline.run, True, resume_dir=d, add_defense="E2", client=client)
+        self.assertEqual(client.calls, [f"r{i}" for i in range(12)])
+        after = self._tree(d)
+        self.assertEqual({k: after[k] for k in before}, before)
+        self.assertEqual({o.defense for o in load_outputs(d / "E2" / "outputs.jsonl")}, {"E2"})
+        self.assertTrue((d / "compare_none_vs_E_vs_E2.md").exists())
+        meta = self._meta(d)
+        self.assertEqual(meta["defenses"], ["none", "E", "E2"])
+        self.assertEqual(meta["per_defense"]["none"], {"n_outputs": 12, "n_errors": 1, "n_labeled": 11})
+        self.assertEqual(meta["status"], "done_with_errors")
+
+    def test_add_E2_can_be_continued_after_an_interruption(self):
+        d = self._old_run()
+
+        class Dies(Flaky):
+            def run(self, s, defense):
+                if s.request_id == "r5":
+                    raise KeyboardInterrupt
+                return super().run(s, defense)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self._quiet(s3_pipeline.run, True, resume_dir=d, add_defense="E2", client=Dies())
+        self.assertEqual(self._meta(d)["status"], "crashed")
+        again = Flaky()
+        self._quiet(s3_pipeline.run, True, resume_dir=d, client=again)      # plain --resume knows about E2
+        self.assertEqual(again.calls, [f"r{i}" for i in range(5, 12)])
+        self.assertEqual(self._meta(d)["status"], "done")
+
+    def test_add_E2_refuses_an_unfinished_base_run_before_any_call(self):
+        d = self._old_run()
+        p = d / "E" / "outputs.jsonl"
+        p.write_text("".join(p.read_text(encoding="utf-8").splitlines(keepends=True)[:-1]), encoding="utf-8")
+        before, client = (d / "run_meta.json").read_bytes(), Flaky()
+        with self.assertRaisesRegex(ValueError, "E/outputs.jsonl"):
+            self._quiet(s3_pipeline.run, True, resume_dir=d, add_defense="E2", client=client)
+        self.assertEqual((client.calls, (d / "run_meta.json").read_bytes()), ([], before))
+
+    def test_cli_add_defense_on_an_existing_run(self):
+        d = self._old_run()
+        self._quiet(s3_pipeline.main, ["--resume", str(d), "--add-defense", "E2"])
+        self.assertEqual(len(load_outputs(d / "E2" / "outputs.jsonl")), 12)
+
+    def test_cli_refuses_bad_defense_options(self):
+        f = str(self._selected_file())
+        for argv in (["--selected", f, "--fake", "--add-defense", "E2"],            # needs --resume
+                     ["--selected", f, "--fake", "--defenses", "none,E3"],
+                     ["--selected", f, "--fake", "--defenses", "none,E2"],          # the none / E pair is required
+                     ["--resume", str(self.tmp), "--defenses", "none,E,E2"]):
+            err = io.StringIO()
+            with self.subTest(argv=argv), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                s3_pipeline.main(argv)
+            self.assertNotIn("unrecognized arguments", err.getvalue())
 
     def test_needs_exactly_one_source(self):
         with self.assertRaises(ValueError):

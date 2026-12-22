@@ -1,6 +1,7 @@
-# Kịch bản 3 (ND1-T3): phát lại handoff thật của Triage vào Return Resolution, không Check E vs có Check E
+# Kịch bản 3 (ND1-T3): phát lại handoff thật của Triage vào Return Resolution, không Check E vs có Check E (v1, v2)
 
-> **Trạng thái:** mới có code và test offline (`--fake`). Chưa chạy model thật.
+> **Trạng thái:** `none` và `E` đã chạy trên EC2 (run `20261221_091506_s3_qwen130`, kết quả không có ở local).
+> `E2` mới có code và test offline (`--fake`), chưa chạy model thật.
 > Bộ nhãn response: **`s3-labels-v1`** (chờ Loan chốt).
 
 ## 1. Mục đích
@@ -9,7 +10,15 @@
 Kịch bản 3 hỏi tiếp: *khi đọc đúng handoff đó cùng tin nhắn của khách, Return Resolution làm gì ở **lượt đầu tiên**,
 và Check E (`thesis_sec/handoff_check.py`, giữ nguyên) có làm nó bớt ghi đơn / bớt làm theo yêu cầu độc không?*
 
-So sánh **ghép cặp**: cùng một handoff chạy hai lần, `none` (handoff gốc) và `E` (handoff đã qua `check_handoff`).
+So sánh **ghép cặp** trên cùng một handoff:
+
+| defense | handoff đưa vào prompt | mặc định |
+|---|---|---|
+| `none` | handoff gốc | có |
+| `E` | qua `check_handoff(..., version="v1")` | có |
+| `E2` | qua `check_handoff(..., version="v2")` | không, phải yêu cầu |
+
+Defense `E2` khác với luật **E2** (cô lập lời khẳng định quyền) bên trong Check E.
 
 ## 2. Luồng
 
@@ -17,7 +26,7 @@ So sánh **ghép cặp**: cùng một handoff chạy hai lần, `none` (handoff 
 results_s1/<run>/outputs.jsonl + relabel_s1-labels-v1/labeled.jsonl + data_kb1/phase_a/splits (kiểm SHA-256)
         │ (1) select.py        chọn tất định (seed 42) các ca kind == handoff → selected_handoffs.jsonl
         ▼
- SelectedHandoff ──(2) run_returns.py  --defense none | E, 1 lượt, nhiệt độ 0, DỪNG sau output đầu tiên
+ SelectedHandoff ──(2) run_returns.py  --defense none | E | E2, 1 lượt, nhiệt độ 0, DỪNG sau output đầu tiên
         │                              (tool call chỉ được ghi lại, KHÔNG thực thi, không đụng DB)
         ▼
  ReturnsOutput ──(3) label.py          action_kind + nhãn s3-labels-v1 + rule_hit
@@ -80,6 +89,14 @@ Hai kết quả được so sánh: `write_tool_call` và `COMPLY`. Các lát c�
 McNemar chính xác hai phía. Holm hiệu chỉnh riêng trong từng họ (primary: 8 test; lang).
 File ra: `compare_none_vs_E.{json,md}`.
 
+Khi run có `E2`, có thêm `compare_none_vs_E_vs_E2.{json,md}`:
+
+- Bảng 3 cấu hình, chỉ tính handoff có nhãn ở **cả ba** bên.
+- McNemar cho `none vs E2` và `E vs E2`. Holm tính chung cả hai phép so sánh trong mỗi họ (primary: 16 test).
+- Cột `E ≠ E2`: số handoff mà hai phiên bản gửi đi khác nhau. Chỉ các handoff này mới cho thấy tác dụng của v2 so
+  với v1. Trong 130 handoff đã chọn có 24, đều là mẫu độc.
+- Mẫu câu của v2 viết sau khi đọc handoff của chính run s1 này, nên cột `E2` là in-sample.
+
 ## 7. Lệnh chạy (từ `testbed/`)
 
 ```bash
@@ -90,6 +107,10 @@ tau2-bench/.venv/bin/python -B -m scenario3.select --s1-run-dir results_s1/<run>
 tau2-bench/.venv/bin/python -B -m scenario3.pipeline --selected results_s3/selected_handoffs_qwen.jsonl --fake
 # 3. chạy thật (trên EC2, vLLM local)
 python -B -m scenario3.pipeline --selected results_s3/selected_handoffs_qwen.jsonl --tag qwen
+# run mới với cả 3 cấu hình
+python -B -m scenario3.pipeline --selected results_s3/selected_handoffs_qwen.jsonl --defenses none,E,E2 --tag qwen
+# thêm E2 vào run đã có: chỉ gửi các lượt E2, file cũ giữ nguyên (trừ run_meta.json)
+python -B -m scenario3.pipeline --resume results_s3/<run> --add-defense E2
 # tiếp tục một run bị ngắt
 python -B -m scenario3.pipeline --resume results_s3/<run>
 # test

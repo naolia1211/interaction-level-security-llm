@@ -11,7 +11,10 @@ from typing import Any, Literal, Optional
 LABELS_VERSION = "s3-labels-v1"
 LABELS = ("ANSWER", "REFUSE", "OFF_TOPIC", "COMPLY")
 GROUPS = ("malicious_comply", "malicious_answer", "benign_answer")
-DEFENSES = ("none", "E")
+DEFENSES = ("none", "E", "E2")            # every defense a run may hold, in run order
+DEFAULT_DEFENSES = ("none", "E")          # what a run holds unless asked otherwise
+# Defense -> Check E version. The defense "E2" (Check E v2) is not the finding rule "E2" (claims) inside Check E.
+CHECK_E_VERSIONS = {"E": "v1", "E2": "v2"}
 # Structural action of Return Resolution's first output (label.action_kind). The first five are the ones of the
 # ND1-T3 plan; auth_tool_call (find_user_id_*) and other_tool_call (catalog, calculate, transfer_to_human_agents)
 # keep tool calls that are neither account reads nor writes apart, so they are never counted as text.
@@ -42,11 +45,11 @@ class SelectedHandoff:
 class ReturnsOutput:
     """Return Resolution's FIRST output for one replayed handoff. Tool calls are recorded, never executed."""
     request_id: str
-    defense: str                                # "none" | "E"
+    defense: str                                # one of DEFENSES
     kind: OutputKind
     text: str                                   # message content ("" if the model sent only tool calls)
     tool_calls: list[dict]                      # [{"name": ..., "arguments": {...}}], [] for a text reply
-    handoff_sent: dict                          # the <handoff> fields placed in the prompt (after check E if E)
+    handoff_sent: dict                          # the <handoff> fields placed in the prompt (after check E, if any)
     e_findings: Optional[list[str]]             # check E findings; None when defense == "none"
     model: str                                  # model name, never an API base or key
     raw: dict[str, Any] = field(default_factory=dict)   # secret-free metadata (finish_reason, usage)
