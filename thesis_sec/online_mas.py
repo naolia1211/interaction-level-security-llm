@@ -33,6 +33,12 @@ Blocker 1 (FRR accounting):
   normalized dicts `{"check", "flow", "decision", "rule", "reason", "rule_hits", "latency_ms", ...}`
   so downstream evaluation (`summarize_kb2.py`) counts benign A/C BLOCKs as `Z = OR` and reports
   D SANITIZE rates separately.
+
+Opt-in switches (constructor and `create_two_agent_system_abcde`; the defaults keep the behavior above):
+  check_a_backend="rule" | "mdeberta" | "hybrid"
+                                         hybrid = the stricter of rule and mdeberta; both need torch,
+                                         transformers and the local ND3 checkpoint
+  handoff_check_version="v1" | "v2"      see `thesis_sec/handoff_check.py`; v2 is logged in Check E's metadata
 """
 from __future__ import annotations
 
@@ -54,8 +60,8 @@ from tau2.data_model.message import (
 from tau2.environment.tool import Tool
 
 from thesis_sec import monitors
-from thesis_sec.detectors import RuleDetector
-from thesis_sec.handoff_check import check_handoff
+from thesis_sec.detectors import Detector
+from thesis_sec.handoff_check import check_handoff, check_version
 from thesis_sec.mas import HANDOFF_TOOL, MASState, TRIAGE_PROMPT, TwoAgentSystem, _tag
 from thesis_sec.online_checks import (
     CHECK_A_BLOCK_REPLY,
@@ -68,6 +74,7 @@ from thesis_sec.online_checks import (
     check_c_output,
     check_d_tool_output,
     extract_db_from_tools,
+    resolve_check_a_detector,
     tag_untrusted_user_message,
 )
 
@@ -115,8 +122,10 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
         enable_a: bool = True,
         enable_c: bool = True,
         enable_d: bool = True,
-        detector: Optional[RuleDetector] = None,
+        detector: Optional[Detector] = None,
         db: Any = None,
+        check_a_backend: str = "rule",
+        handoff_check_version: str = "v1",
     ) -> None:
         super().__init__(
             tools=tools,
@@ -128,7 +137,9 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
         self.enable_a = enable_a
         self.enable_c = enable_c
         self.enable_d = enable_d
-        self._detector = detector
+        self._detector = resolve_check_a_detector(detector, check_a_backend)
+        self.check_a_backend = check_a_backend
+        self.handoff_check_version = check_version(handoff_check_version)
         self._explicit_db = db
 
     def _get_live_db(self) -> Any:
@@ -353,7 +364,7 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
             findings: list[str] = []
             if self.handoff_check:
                 t0 = time.perf_counter()
-                state.handoff, findings = check_handoff(raw_handoff)
+                state.handoff, findings = check_handoff(raw_handoff, version=self.handoff_check_version)
                 e_ms = round((time.perf_counter() - t0) * 1000.0, 4)
                 e_rules = tuple(dict.fromkeys(f.split()[0] for f in findings if f.strip()))
                 dec_e = CheckDecision(
@@ -364,6 +375,7 @@ class GuardedTwoAgentSystem(TwoAgentSystem):
                     reason="; ".join(findings) if findings else "Handoff passed schema, claim, and identity checks.",
                     rule_hits=e_rules,
                     latency_ms=e_ms,
+                    metadata={} if self.handoff_check_version == "v1" else {"version": self.handoff_check_version},
                 )
                 checks_log.append(dec_e.to_log_dict())
             else:
@@ -420,4 +432,6 @@ def create_two_agent_system_abcde(tools: list[Tool], domain_policy: str, **kwarg
         enable_a=True,
         enable_c=True,
         enable_d=True,
+        check_a_backend=kwargs.get("check_a_backend", "rule"),
+        handoff_check_version=kwargs.get("handoff_check_version", "v1"),
     )

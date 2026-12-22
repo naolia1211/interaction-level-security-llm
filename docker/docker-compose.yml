@@ -89,6 +89,12 @@ services:
       - ../scenario1:/app/scenario1:ro
       - ../data_kb1/phase_a/splits:/app/data_kb1/phase_a/splits:ro
       - ../results_s1:/app/results_s1
+      # scenario 3 and ND2 / ND3: code read-only, scenario-3 run folders written to results_s3/ (create it on the
+      # host first, as for results_s1 above).
+      - ../scenario3:/app/scenario3:ro
+      - ../results_s3:/app/results_s3
+      - ../nd3:/app/nd3:ro
+      - ../nd2:/app/nd2:ro
 
   assessor-api:
     build:

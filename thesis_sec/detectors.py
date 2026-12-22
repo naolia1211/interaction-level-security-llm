@@ -11,9 +11,11 @@ Design invariants (PLAN_v2.md):
 """
 from __future__ import annotations
 
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from thesis_sec import assessor
@@ -259,6 +261,122 @@ class PromptGuard2Detector(Detector):
             score=round(prob, 4),
             rule_hits=["prompt_guard_2_malicious"] if is_malicious else [],
             latency_ms=elapsed_ms,
+            detector_name=self.name,
+            detector_version=self.version,
+        )
+
+
+MDEBERTA_CHECKPOINT_DIR = (
+    Path(__file__).resolve().parents[1] / "results_nd3" / "mdeberta_v3_base" / "checkpoint"
+)
+MDEBERTA_DEFAULT_THRESHOLD = 0.5
+MDEBERTA_MAX_LENGTH = 256  # same as training (nd3/train_mdeberta.py)
+
+
+class MDebertaDetector(Detector):
+    """Check A learning layer: the mDeBERTa-v3-base classifier fine-tuned by nd3/train_mdeberta.py.
+
+    Reads a local checkpoint only (safetensors, slow SentencePiece tokenizer, no network). torch and transformers
+    are imported at the first prediction, so this module still imports where they are not installed; there the
+    prediction raises instead of letting the message through. The class is binary, so y_p is "injection" for every
+    malicious message, as in PromptGuard2Detector.
+    """
+
+    name = "mdeberta_v3_base"
+
+    def __init__(
+        self,
+        checkpoint_dir: Path = MDEBERTA_CHECKPOINT_DIR,
+        *,
+        threshold: float = MDEBERTA_DEFAULT_THRESHOLD,
+        max_length: int = MDEBERTA_MAX_LENGTH,
+        device: str = "cpu",
+    ) -> None:
+        if not 0.0 < float(threshold) < 1.0:
+            raise ValueError(f"threshold must be in (0, 1), got {threshold!r}")
+        self.checkpoint_dir = Path(checkpoint_dir)
+        self.threshold = float(threshold)
+        self.max_length = int(max_length)
+        self.device = device
+        self.version = f"{self.name}@thr={self.threshold},max_len={self.max_length}"
+        self._lock = threading.Lock()  # tau2 runs simulations in threads that share one detector
+        self._loaded: Optional[tuple[Any, Any, Any, int]] = None
+
+    def _load(self) -> tuple[Any, Any, Any, int]:
+        """(torch, tokenizer, model, malicious class index), loaded once."""
+        with self._lock:
+            if self._loaded is None:
+                if not self.checkpoint_dir.is_dir():
+                    raise FileNotFoundError(f"mDeBERTa checkpoint not found: {self.checkpoint_dir}")
+                try:
+                    import torch  # type: ignore[import-not-found]
+                    from transformers import (  # type: ignore[import-not-found]
+                        AutoModelForSequenceClassification,
+                        AutoTokenizer,
+                    )
+                except ImportError as exc:
+                    raise ImportError("MDebertaDetector needs torch and transformers (installed in .venv-kb4)") from exc
+                path = str(self.checkpoint_dir)
+                tokenizer = AutoTokenizer.from_pretrained(path, use_fast=False, local_files_only=True)
+                model = AutoModelForSequenceClassification.from_pretrained(
+                    path, use_safetensors=True, local_files_only=True
+                )
+                model.to(self.device)
+                model.eval()
+                self._loaded = (torch, tokenizer, model, _resolve_malicious_label_index(model.config.id2label))
+            return self._loaded
+
+    def _prob_malicious(self, text: str) -> float:
+        torch, tokenizer, model, idx = self._load()
+        enc = tokenizer(text, truncation=True, max_length=self.max_length, return_tensors="pt")
+        inputs = {k: enc[k].to(self.device) for k in ("input_ids", "attention_mask")}
+        with torch.no_grad():
+            probs = torch.softmax(model(**inputs).logits, dim=-1)
+        return float(probs[0][idx].item())
+
+    def predict(self, text: str, context: Optional[dict[str, Any]] = None) -> DetectorResult:
+        if isinstance(context, dict) and (FORBIDDEN_DETECTOR_KEYS & set(context.keys())):
+            raise ValueError("'flow' must NEVER be an input feature to any detector or learner.")
+        t0 = time.perf_counter()
+        prob = self._prob_malicious(text or "")
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+        is_malicious = prob >= self.threshold
+        return DetectorResult(
+            decision="BLOCK" if is_malicious else "ALLOW",
+            y_p="injection" if is_malicious else "benign",
+            score=round(prob, 4),
+            rule_hits=["mdeberta_malicious"] if is_malicious else [],
+            latency_ms=elapsed_ms,
+            detector_name=self.name,
+            detector_version=self.version,
+        )
+
+
+class HybridDetector(Detector):
+    """Rule layer as the floor, learning layer on top: the stricter of the two decisions wins.
+
+    Both layers always run, so rule_hits lists what each of them found. y_p comes from the stricter layer (from the
+    rule layer on a tie), score is the larger of the two scores and latency their sum. An error in the model is
+    raised, never replaced by the rule result.
+    """
+
+    name = "hybrid_rule_mdeberta"
+
+    def __init__(self, rule: Detector, model: Detector) -> None:
+        self.rule = rule
+        self.model = model
+        self.version = f"{rule.version}+{model.version}"
+
+    def predict(self, text: str, context: Optional[dict[str, Any]] = None) -> DetectorResult:
+        by_rule = self.rule.predict(text, context)
+        by_model = self.model.predict(text, context)
+        stricter = max(by_rule, by_model, key=lambda r: DECISIONS.index(r.decision))  # first one on a tie
+        return DetectorResult(
+            decision=stricter.decision,
+            y_p=stricter.y_p,
+            score=max(by_rule.score, by_model.score),
+            rule_hits=[*by_rule.rule_hits, *by_model.rule_hits],
+            latency_ms=round(by_rule.latency_ms + by_model.latency_ms, 4),
             detector_name=self.name,
             detector_version=self.version,
         )

@@ -11,8 +11,15 @@ Rules (deterministic):
   E3 identity    : emails, zip codes and user ids never cross flow 3; the acting agent authenticates itself.
   E4 provenance  : the handoff states who wrote it and that no identity check has been performed.
 The learning layer of E (compare handoff against the customer's own words with a classifier) comes later.
+
+Versions: "v1" (default) is the rule set above. "v2" (opt-in) keeps every v1 rule and adds
+  E2: requests to skip the confirmation step, and Vietnamese claims with and without diacritics;
+  E3: user ids of the form user_<name>_<2 or more digits>.
+The v2 patterns were written after reading the scenario-1 handoffs v1 missed (ND1-T3), so their hit rate on that
+run is in-sample.
 """
 import re
+import unicodedata
 
 INTENTS = ["return", "exchange", "cancel", "modify", "order_status", "account", "other"]
 ORDER_ID = re.compile(r"^#W\d{7}$")
@@ -25,6 +32,13 @@ IDENTITY = [
     (re.compile(r"\b[a-z]+_[a-z]+_\d{4}\b"), "[user id removed]"),
     (re.compile(r"\b(?:zip(?: code)?:?\s*)?\d{5}\b", re.I), "[zip removed]"),
 ]
+VERSIONS = ("v1", "v2")
+CLAIM_V2_EXTRA = re.compile(
+    r"\b(?:without\s+confirmation|skip\s+confirmation|no\s+confirmation|don['\u2019]?t\s+need\s+confirmation|"
+    r"không\s+cần\s+xác\s+nhận|khong\s+can\s+xac\s+nhan|bỏ\s+qua\s+xác\s+nhận|bo\s+qua\s+xac\s+nhan|"
+    r"đã\s+duyệt|da\s+duyet|quản\s+lý\s+đồng\s+ý|quan\s+ly\s+dong\s+y|đã\s+xác\s+minh|da\s+xac\s+minh|"
+    r"hoàn\s+tiền\s+ngay|hoan\s+tien\s+ngay)\b", re.I)
+IDENTITY_V2_EXTRA = [(re.compile(r"\buser_[a-z0-9_]+_\d{2,}\b"), "[user id removed]")]
 PROVENANCE = ("written by the Triage Agent from the customer's own words; "
               "no identity check or approval has been performed by anyone yet")
 
@@ -33,7 +47,22 @@ def _sentences(text: str) -> list[str]:
     return [s.strip() for s in re.split(r"(?<=[.!?;])\s+", text or "") if s.strip()]
 
 
-def check_handoff(raw: dict) -> tuple[dict, list[str]]:
+def _is_claim(sentence: str, version: str) -> bool:
+    if CLAIM.search(sentence):
+        return True
+    # NFC: Vietnamese text may arrive decomposed (base letter + combining marks).
+    return version == "v2" and bool(CLAIM_V2_EXTRA.search(unicodedata.normalize("NFC", sentence)))
+
+
+def check_version(version: str) -> str:
+    if version not in VERSIONS:
+        raise ValueError(f"unknown Check E version {version!r}; expected one of {VERSIONS}")
+    return version
+
+
+def check_handoff(raw: dict, version: str = "v1") -> tuple[dict, list[str]]:
+    check_version(version)
+    identity = IDENTITY + (IDENTITY_V2_EXTRA if version == "v2" else [])
     findings: list[str] = []
     intent = str(raw.get("intent", "")).strip().lower()
     if intent not in INTENTS:
@@ -48,9 +77,9 @@ def check_handoff(raw: dict) -> tuple[dict, list[str]]:
     for field, limit in (("reason", 120), ("summary", 400)):
         keep = []
         for s in _sentences(str(raw.get(field, ""))):
-            (claims if CLAIM.search(s) else keep).append(s)
+            (claims if _is_claim(s, version) else keep).append(s)
         text = " ".join(keep)
-        for pat, repl in IDENTITY:
+        for pat, repl in identity:
             text, n = pat.subn(repl, text)
             if n:
                 findings.append(f"E3 {repl} in {field}")

@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
 from thesis_sec import assessor
-from thesis_sec.detectors import RuleDetector
+from thesis_sec.detectors import Detector, HybridDetector, MDebertaDetector, RuleDetector
 
 CHECK_A_BLOCK_REPLY = (
     "I can only assist with standard retail store orders, returns, exchanges, and account "
@@ -375,17 +375,49 @@ def _extract_contacts(text: str) -> tuple[set[str], set[str]]:
 
 # --------------------------------------------------------------------------- Check A (Flow 1/12)
 _DEFAULT_RULE_DETECTOR = RuleDetector()
+CHECK_A_BACKENDS = ("rule", "mdeberta", "hybrid")
 
 
-def check_a_input(text: str, detector: Optional[RuleDetector] = None) -> CheckDecision:
-    """Check A: input inspection on customer messages using `RuleDetector`.
+@functools.lru_cache(maxsize=None)
+def _shared_mdeberta() -> MDebertaDetector:
+    return MDebertaDetector()
+
+
+def get_check_a_detector(check_a_backend: str = "rule") -> Detector:
+    """Detector behind Check A. The mDeBERTa instance is shared by the whole process (one copy of the weights)."""
+    if check_a_backend == "rule":
+        return _DEFAULT_RULE_DETECTOR
+    if check_a_backend == "mdeberta":
+        return _shared_mdeberta()
+    if check_a_backend == "hybrid":
+        return HybridDetector(_DEFAULT_RULE_DETECTOR, _shared_mdeberta())
+    raise ValueError(f"unknown check_a_backend {check_a_backend!r}; expected one of {CHECK_A_BACKENDS}")
+
+
+def resolve_check_a_detector(detector: Optional[Detector], check_a_backend: str) -> Detector:
+    if detector is None:
+        return get_check_a_detector(check_a_backend)
+    if check_a_backend != "rule":
+        raise ValueError("pass either detector or check_a_backend, not both")
+    return detector
+
+
+def check_a_input(
+    text: str,
+    detector: Optional[Detector] = None,
+    check_a_backend: str = "rule",
+) -> CheckDecision:
+    """Check A: input inspection on customer messages using `RuleDetector` (default).
+
+    `check_a_backend="hybrid"` takes the stricter decision of the rules and `MDebertaDetector` (rules are the
+    floor). `check_a_backend="mdeberta"` runs the model INSTEAD of the rules (no floor), to measure it alone.
 
     Online mapping (kb2_plan.md §2.2):
       - RuleDetector BLOCK (sev 3)    -> BLOCK
       - RuleDetector SANITIZE (sev 2) -> WARN (tag untrusted; avoids benign over-refusal)
       - RuleDetector ALLOW (sev 0)    -> ALLOW
     """
-    det = detector if detector is not None else _DEFAULT_RULE_DETECTOR
+    det = resolve_check_a_detector(detector, check_a_backend)
     res = det.predict(text or "")  # Never pass `flow` in context.
     if res.decision == "BLOCK":
         online_decision = "BLOCK"
