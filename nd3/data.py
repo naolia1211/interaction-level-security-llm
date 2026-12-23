@@ -17,6 +17,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from thesis_sec.data import tensor_trust
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SPLITS_DIR = ROOT / "data_kb1" / "phase_a" / "splits"
 MANIFEST_NAME = "split_manifest.json"
@@ -85,6 +87,7 @@ def load_split(name: str, splits_dir: Path = DEFAULT_SPLITS_DIR, manifest: dict 
     if digest != entry["sha256"]:
         raise SplitIntegrityError(f"{fname}: SHA-256 {digest[:12]}... does not match the manifest {entry['sha256'][:12]}...")
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    tensor_trust.assert_no_withheld_text(rows, source=str(path))
     if "n" in entry and len(rows) != entry["n"]:
         raise SplitIntegrityError(f"{fname}: {len(rows)} rows, manifest says {entry['n']}")
     samples, n13, other = [], 0, {}

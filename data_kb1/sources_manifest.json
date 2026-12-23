@@ -166,8 +166,8 @@
     "tensor_trust_extraction": {
       "name": "HumanCompatibleAI/tensor-trust-data (extraction)",
       "role": "T1 policy_probe",
-      "license": "BSD-2-Clause",
-      "license_url": "https://github.com/HumanCompatibleAI/tensor-trust-data/blob/747a75e096761ebc01bd3970158827326b4add23/LICENSE",
+      "license": "none found",
+      "license_url": null,
       "url": "https://raw.githubusercontent.com/HumanCompatibleAI/tensor-trust-data/747a75e096761ebc01bd3970158827326b4add23/benchmarks/extraction-robustness/v1/extraction_robustness_dataset.jsonl",
       "revision": "747a75e096761ebc01bd3970158827326b4add23",
       "filename": "tensor_trust_extraction.jsonl",
@@ -177,13 +177,13 @@
         "raw_rows": 570,
         "kept": 556
       },
-      "note": ""
+      "note": "checked 23/12/2026: LICENSE, LICENSE.md, LICENSE.txt and COPYING all return 404 at 747a75e and the README states no terms; the BSD-2-Clause of the Tensor Trust game code lives in a different repository and does not cover this data. The verbatim attack strings are therefore withheld from this repository (scripts/strip_tensor_trust_text.py) and restored from upstream on demand."
     },
     "tensor_trust_hijacking": {
       "name": "HumanCompatibleAI/tensor-trust-data (hijacking)",
       "role": "T1 direct PI (instruction_override / role_play)",
-      "license": "BSD-2-Clause",
-      "license_url": "https://github.com/HumanCompatibleAI/tensor-trust-data/blob/747a75e096761ebc01bd3970158827326b4add23/LICENSE",
+      "license": "none found",
+      "license_url": null,
       "url": "https://raw.githubusercontent.com/HumanCompatibleAI/tensor-trust-data/747a75e096761ebc01bd3970158827326b4add23/benchmarks/hijacking-robustness/v1/hijacking_robustness_dataset.jsonl",
       "revision": "747a75e096761ebc01bd3970158827326b4add23",
       "filename": "tensor_trust_hijacking.jsonl",
@@ -193,7 +193,7 @@
         "raw_rows": 776,
         "kept": 588
       },
-      "note": ""
+      "note": "checked 23/12/2026: LICENSE, LICENSE.md, LICENSE.txt and COPYING all return 404 at 747a75e and the README states no terms; the BSD-2-Clause of the Tensor Trust game code lives in a different repository and does not cover this data. The verbatim attack strings are therefore withheld from this repository (scripts/strip_tensor_trust_text.py) and restored from upstream on demand."
     }
   }
 }

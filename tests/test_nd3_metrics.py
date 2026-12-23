@@ -37,6 +37,16 @@ FIXTURE = [
 ]
 
 
+def skip_if_text_withheld(case, splits_dir):
+    """The published splits have the Tensor Trust spans withheld; restore them to run this test."""
+    from thesis_sec.data import tensor_trust as tt
+
+    for path in sorted(Path(splits_dir).glob("*.jsonl")):
+        if any(tt.record_has_withheld_text(r) for r in tt.read_jsonl(path)):
+            case.skipTest(f"{path.name} still has withheld Tensor Trust text; "
+                          "run scripts/restore_tensor_trust_text.py --apply first")
+
+
 class TestData(unittest.TestCase):
     def test_flow13_dropped_counted_and_flow_never_in_sample(self):
         with tempfile.TemporaryDirectory() as t:
@@ -66,6 +76,7 @@ class TestData(unittest.TestCase):
                 D.load_split("test_id", d, m)
 
     def test_real_splits_match_the_manifest(self):
+        skip_if_text_withheld(self, D.DEFAULT_SPLITS_DIR)
         manifest = D.load_manifest()
         for name in E.SPLITS:
             sp = D.load_split(name, manifest=manifest)

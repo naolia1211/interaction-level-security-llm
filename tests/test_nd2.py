@@ -152,6 +152,8 @@ class TestWaveSplit(unittest.TestCase):
         d = D.ROOT / "data_kb1" / "v2" / "splits"
         if not (d / D.MANIFEST_NAME).is_file():
             self.skipTest("KB1 v2 splits not present")
+        from tests.test_nd3_metrics import skip_if_text_withheld
+        skip_if_text_withheld(self, d)
         w = self.I.build_data(d, 42, 0.30)["waves"]
         mal = lambda ss: sum(s.y_bin for s in ss)                           # noqa: E731
         self.assertEqual((mal(w["wave1"]), mal(w["wave2"])), (908, 54))      # Wave 2 = the same 54 samples as in v1
@@ -160,6 +162,8 @@ class TestWaveSplit(unittest.TestCase):
     def test_real_kb1_counts(self):
         if not (D.DEFAULT_SPLITS_DIR / D.MANIFEST_NAME).is_file():
             self.skipTest("KB1 splits not present")
+        from tests.test_nd3_metrics import skip_if_text_withheld
+        skip_if_text_withheld(self, D.DEFAULT_SPLITS_DIR)
         data = self.I.build_data(D.DEFAULT_SPLITS_DIR, 42, 0.30)
         w = data["waves"]
         mal = lambda ss: sum(s.y_bin for s in ss)                           # noqa: E731

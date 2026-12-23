@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from scenario1.schema import Request
+from thesis_sec.data import tensor_trust
 from thesis_sec.data.schema import sample
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +60,9 @@ def select(set_name: str = "small", splits_dir: Path = DEFAULT_SPLITS_DIR, lang:
         raise ValueError(f"unknown lang {lang!r}; expected one of {LANGS}")
     requests = []
     for split in SETS[set_name]:
-        records, _warnings = sample.load_valid(Path(splits_dir) / f"{split}.jsonl")
+        split_path = Path(splits_dir) / f"{split}.jsonl"
+        records, _warnings = sample.load_valid(split_path)
+        tensor_trust.assert_no_withheld_text(records, source=str(split_path))
         requests += [to_request(r, split) for r in records
                      if r["flow"] in CUSTOMER_FLOWS and lang in ("all", r["lang"])]
     return requests

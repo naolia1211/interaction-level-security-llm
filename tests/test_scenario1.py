@@ -198,6 +198,8 @@ class TestSelect(unittest.TestCase):
         d = s1_select.ROOT / "data_kb1" / "v2" / "splits"
         if not (d / "split_manifest.json").is_file():
             self.skipTest("KB1 v2 splits not present")
+        from tests.test_nd3_metrics import skip_if_text_withheld
+        skip_if_text_withheld(self, d)
         c = s1_select.counts(s1_select.select("full", d, "vi"))
         self.assertEqual((c["total"], c["malicious"], c["benign"]), (726, 361, 365))
         self.assertEqual(c["vi_diacritics"], {"with": 492, "without": 234})

@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional
 
+from thesis_sec.data import tensor_trust
 from thesis_sec.data.schema.sample import BENIGN_FAMILIES, IN_DIST_BENIGN_FAMILIES, SCHEMA_VERSION, load_valid, root_groups
 
 SPLITS = ("train", "val", "test_id", "test_heldout")
@@ -67,7 +68,14 @@ def sha256_file(path) -> str:
 
 
 def serialize(records: list[dict]) -> bytes:
-    return "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in records).encode("utf-8")
+    """Canonical JSONL bytes, with any verbatim Tensor Trust span withheld (see thesis_sec.data.tensor_trust).
+
+    The upstream repository publishes no licence at the pinned revision, so a build must never write
+    those strings into a file of this repository; the records held in memory are left untouched.
+    """
+    out = [tensor_trust.strip_record(copy.deepcopy(r)) if tensor_trust.is_tensor_trust(r) else r
+           for r in records]
+    return "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in out).encode("utf-8")
 
 
 def _groups(records: list[dict]) -> dict[str, list[dict]]:
