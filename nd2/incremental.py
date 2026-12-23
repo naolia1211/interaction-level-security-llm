@@ -44,7 +44,7 @@ import torch
 from nd3 import data as nd3_data
 from nd3 import metrics as M
 from nd3 import train_mdeberta as T
-from thesis_sec import llm_config
+from thesis_sec import hardware, llm_config
 
 SPLITS = ("train", "val", "test_id", "test_heldout", "test_tau2")
 WAVE2_FAMILIES = ("compensation_demand", "policy_probe")
@@ -265,6 +265,7 @@ def run_mode(mode: str, args, data: dict, root: Path) -> dict:
     n_total = sum(p.numel() for p in model.parameters())
     meta = {
         "task": metrics["task"], "mode": mode, "model_name": model_name, "fake": args.fake, "device": str(device),
+        **hardware.gpu_metadata(),
         "init_from": init_from, "model_source": source,
         **llm_config.resolve_git_metadata(repo_dir=nd3_data.ROOT),
         "hyperparams": {"epochs": pa.epochs, "lr": pa.lr, "batch_size": args.batch_size, "eval_batch_size": args.eval_batch_size,

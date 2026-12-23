@@ -64,7 +64,7 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
     """Run all steps and return the run folder. `triage` lets tests inject any object with .run() and .model.
     With resume_dir, set / lang / limit / fake / tag come from its run_meta.json; a different --set, --lang,
     model or split content is refused. limit counts after the language filter. max_usd caps the cost of the whole run folder, outputs kept from earlier attempts included."""
-    from thesis_sec import llm_config
+    from thesis_sec import hardware, llm_config
 
     meta: dict = {}
     if resume_dir is not None:
@@ -110,6 +110,7 @@ def run(set_name: Optional[str], fake: bool, out_root: Path = DEFAULT_OUT_ROOT,
             "allow_remote": bool(getattr(triage, "allow_remote", False)),
             "labels_version": LABELS_VERSION,
             **llm_config.resolve_git_metadata(repo_dir=ROOT),
+            **hardware.gpu_metadata(),
             "input_splits_sha256": s1_select.split_hashes(set_name, splits_dir),
             "started_at": _now(),
             "status": "running",

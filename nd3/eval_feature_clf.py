@@ -304,7 +304,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None) -> dict:
-    from thesis_sec import llm_config
+    from thesis_sec import hardware, llm_config
 
     args = parse_args(argv)
     out = T.check_output_dir(args.output_dir, args.overwrite)
@@ -349,6 +349,7 @@ def main(argv=None) -> dict:
     }
     meta = {
         "task": metrics["task"], "model_name": MODEL_NAME, "fake": False, "device": "cpu",
+        **hardware.gpu_metadata(),
         "model_source": {"kind": "logistic regression trained here", "features": len(FEATURES)},
         **llm_config.resolve_git_metadata(repo_dir=nd3_data.ROOT),
         "hyperparams": {"l2": args.l2, "max_iter": args.max_iter, "max_frr": args.max_frr, "seed": args.seed,

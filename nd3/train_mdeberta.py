@@ -387,7 +387,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None) -> dict:
-    from thesis_sec import llm_config
+    from thesis_sec import hardware, llm_config
     import transformers
 
     args = parse_args(argv)
@@ -445,6 +445,7 @@ def main(argv=None) -> dict:
     n_total = sum(p.numel() for p in model.parameters())
     meta = {
         "task": metrics["task"], "model_name": model_name, "fake": args.fake, "device": str(device),
+        **hardware.gpu_metadata(),
         "model_source": source,
         **llm_config.resolve_git_metadata(repo_dir=nd3_data.ROOT),
         "hyperparams": hyperparams_of(args),

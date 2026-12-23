@@ -86,7 +86,7 @@ def run(fake: bool, out_root: Path = DEFAULT_OUT_ROOT, selected: Optional[Path] 
         defenses=DEFAULT_DEFENSES, add_defense: Optional[str] = None) -> Path:
     """Run every step and return the run folder. `client` lets tests inject any object with .run() and .model.
     `defenses` is for a new run; a resumed run keeps its own, plus `add_defense` if given."""
-    from thesis_sec import llm_config
+    from thesis_sec import hardware, llm_config
 
     defenses = check_defenses(defenses)
     if add_defense is not None and resume_dir is None:
@@ -119,7 +119,7 @@ def run(fake: bool, out_root: Path = DEFAULT_OUT_ROOT, selected: Optional[Path] 
             s3_select.write_selected(out_dir / SELECTED_NAME, rows, sel_meta)
             source = {"selected_from": None, "selection_meta": sel_meta}
         meta = {"fake": fake, "limit": limit, "tag": tag, "defenses": list(defenses), "labels_version": LABELS_VERSION,
-                **llm_config.resolve_git_metadata(repo_dir=ROOT), **source,
+                **llm_config.resolve_git_metadata(repo_dir=ROOT), **hardware.gpu_metadata(), **source,
                 "selected_sha256": _sha256(out_dir / SELECTED_NAME), "started_at": _now(), "status": "running"}
 
     rows = s3_select.load_selected(out_dir / SELECTED_NAME)

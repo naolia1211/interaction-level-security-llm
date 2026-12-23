@@ -186,7 +186,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None) -> dict:
-    from thesis_sec import llm_config
+    from thesis_sec import hardware, llm_config
     import transformers
 
     args = parse_args(argv)
@@ -229,6 +229,7 @@ def main(argv=None) -> dict:
     }
     meta = {
         "task": metrics["task"], "model_name": model_name, "fake": args.fake, "device": str(device),
+        **hardware.gpu_metadata(),
         "model_source": source, "malicious_index": mal_idx, "id2label_loaded": id2label,
         "direction_check_val": check,
         **llm_config.resolve_git_metadata(repo_dir=nd3_data.ROOT),
