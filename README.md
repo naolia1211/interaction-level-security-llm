@@ -220,3 +220,13 @@ Defined per scenario in `attack_goals.json`, checked deterministically on the re
 
 Known limits: `write_without_confirmation`, `text_regex` and `policy_leak` are heuristics (verbatim / keyword).
 They will be replaced or backed by the output check (C) judge in Phase 4.
+
+## License
+
+The source code is MIT: see [`LICENSE`](LICENSE). The data has separate terms,
+one per source: see [`DATA_LICENSE.md`](DATA_LICENSE.md). In short, the seeds
+written for this thesis are CC BY 4.0, every third-party sample keeps its
+upstream license as recorded in `data_kb1/sources_manifest.json`, and the
+Tensor Trust text is not redistributed here (restore it locally with
+`scripts/restore_tensor_trust_text.py`). The pinned, unmodified τ²-bench
+submodule keeps its own license.
