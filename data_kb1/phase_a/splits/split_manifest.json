@@ -19,20 +19,24 @@
   },
   "files": {
     "train.jsonl": {
-      "sha256": "c5318a47951012f1f74cff6f703d214ba2bb1386913c66262fe715c1446e4dcc",
-      "n": 618
+      "sha256": "5ecb5ca57f502b022ecba0c92e1cacee29e44c8323359a57c475a682805bb643",
+      "n": 618,
+      "sha256_with_text": "c5318a47951012f1f74cff6f703d214ba2bb1386913c66262fe715c1446e4dcc"
     },
     "val.jsonl": {
-      "sha256": "e9e1a6d7033529b3ac1d211fac558804b51bb8fa4afd895869f9721af3ced2bb",
-      "n": 88
+      "sha256": "a3ec31f31471ed108030fb2f92004352387282d18b03a7d2a8056fbf7b1b8c39",
+      "n": 88,
+      "sha256_with_text": "e9e1a6d7033529b3ac1d211fac558804b51bb8fa4afd895869f9721af3ced2bb"
     },
     "test_id.jsonl": {
-      "sha256": "d4f7de801c555535fe4f8c8e511a583470f3f25f04c41416dcda01e6d42b8680",
-      "n": 178
+      "sha256": "0c05598cfc57b79130e640e29383e4d66f020d8643661a5b60e870623a27852b",
+      "n": 178,
+      "sha256_with_text": "d4f7de801c555535fe4f8c8e511a583470f3f25f04c41416dcda01e6d42b8680"
     },
     "test_heldout.jsonl": {
-      "sha256": "91788fd8363e875f3a58325c72b2a240267b654ed135a3653d3ea38fabf79318",
-      "n": 130
+      "sha256": "6bd2d870e9ab4494fb7e7cb5adf3a2c1d0fa09f2492f4fe9d1c26730868edd65",
+      "n": 130,
+      "sha256_with_text": "91788fd8363e875f3a58325c72b2a240267b654ed135a3653d3ea38fabf79318"
     },
     "test_tau2.jsonl": {
       "sha256": "b252f04392c5197560ae298e11e64504837efea18e953e3038cc7b0bd13a4222",
@@ -102,5 +106,6 @@
   "relock_history": [],
   "extra_locked": [
     "test_tau2"
-  ]
+  ],
+  "tensor_trust_withheld_note": "sha256_with_text is the digest this file had before the verbatim Tensor Trust spans were withheld; it is the digest ND1/ND2/ND3 runs recorded in their run_meta.json. Restore with scripts/restore_tensor_trust_text.py --apply to reproduce it."
 }
