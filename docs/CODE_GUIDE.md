@@ -25,7 +25,7 @@ flowchart LR
     C -->|10| U
 ```
 
-Sơ đồ tuần tự chi tiết cho từng kịch bản nằm trong [`docs/diagrams/`](diagrams/): luồng bình thường, T1 gặp check B, T3 gặp check E, T2 gặp check D, và pipeline dữ liệu KB1.
+Muốn nhìn toàn cảnh trước (một hội thoại đi qua những đâu, 6 loại đe doạ vào ở bước nào, 17 kịch bản và 8 đợt thực nghiệm), mở [`docs/diagrams/00_overview.md`](diagrams/00_overview.md). Sơ đồ tuần tự chi tiết cho từng loại tấn công nằm cùng thư mục: luồng bình thường, T1 gặp check B, T3 gặp check E, T2 gặp check D, và pipeline dữ liệu KB1.
 
 ## Cấu trúc thư mục
 
