@@ -2,7 +2,8 @@
 
 Ngày soạn: 23/12/2026. Trạng thái: **bản thảo, chờ thầy duyệt.**
 Sửa 26/12/2026: B.1 viết lại theo defense `E2` (Check E v2) đã có trong mã và theo kết
-quả so ba chiều đã chạy; bản 23/12 bỏ sót cả hai.
+quả so ba chiều đã chạy; bản 23/12 bỏ sót cả hai. A.5 đặt lại câu hỏi cho thầy theo trục
+**vai trò** của mô hình tự xây thay vì trục quy mô, kéo theo A.1 mục (i) và A.4.
 
 Mọi con số đã có đều kèm đường dẫn file. Con số chưa đo được ghi rõ là **ước tính**;
 không có con số nào trong tài liệu này đến từ một lần chạy mới, vì kế hoạch được soạn
@@ -38,6 +39,10 @@ phương án: tổng số giờ GPU mỗi tháng không được vượt ~40 gi�
 | Chi phí | **ước tính** 180–500 USD, tức **gấp 4–10 lần trần tháng** |
 | Ưu | Kiểm soát tuyệt đối dữ liệu huấn luyện: trả lời được "mô hình đã thấy mẫu tấn công nào". Attention head sạch, không mang thói quen của model nền |
 | Nhược | Mô hình 100M **không đủ năng lực làm Triage**: không gọi được tool theo JSON schema, không giữ được chính sách dài trong context. Nguyên cả pipeline ND1-T1 sẽ đo một mô hình không biết làm việc, nên kết quả nói về năng lực chứ không về an toàn |
+
+Mọi con số trong bảng trên là cho **vai trò agent**. Nếu mô hình tự xây được đặt ở Check A
+(câu 1 mục A.5), yêu cầu dữ liệu nhỏ hơn nhiều bậc vì đó là bài phân loại nhị phân chứ
+không phải sinh hội thoại, và phương án (i) trở nên chạy được trong trần ngân sách.
 
 #### (ii) Lấy một model mở nhỏ (0,5–1,5B), fine-tune instruction + an toàn cho retail
 
@@ -148,10 +153,11 @@ và AUROC theo lớp. Tỉ lệ luôn ghi kèm k/n, như mọi chỗ khác trong
 **Thí nghiệm nhỏ làm được trong một tuần:**
 
 > Lấy 200 yêu cầu từ `data_kb1/v2/splits/test_id.jsonl` (100 malicious, 100 benign,
-> cân bằng có dấu / không dấu). Chạy model đã fine-tune ở (ii) qua `transformers` với
-> hook, ghi attention mass vào vùng neo. Xếp hạng head theo chênh lệch mass giữa hai
-> lớp. Lấy 10 head đầu bảng, tắt từng head một, đo lại nhãn. Báo: bảng 10 head ×
-> Δ COMPLY (k/n, Wilson CI, p McNemar sau Holm).
+> cân bằng có dấu / không dấu). Chạy mô hình đang xét qua `transformers` với hook, ghi
+> attention mass vào vùng neo. Mô hình nào là tuỳ câu 4 mục A.5: Qwen3-8B nếu muốn trả
+> lời "head nào khiến mô hình nghe lời", model đã fine-tune ở (ii) nếu theo phương án cũ.
+> Xếp hạng head theo chênh lệch mass giữa hai lớp. Lấy 10 head đầu bảng, tắt từng head
+> một, đo lại nhãn. Báo: bảng 10 head × Δ COMPLY (k/n, Wilson CI, p McNemar sau Holm).
 
 Chi phí: **ước tính** 2–3 giờ A10G (~3 USD), hoặc 0 USD nếu chạy CPU với model 0,5B.
 Đầu ra là một bảng và một hình, đủ cho một mục trong khoá luận.
@@ -170,15 +176,32 @@ Chi phí: **ước tính** 2–3 giờ A10G (~3 USD), hoặc 0 USD nếu chạy 
 
 **Cần hỏi thầy:**
 
-1. **Quy mô model:** 0,5B/1,5B fine-tune có được tính là "mô hình tự xây dựng" không, hay
-   thầy yêu cầu đúng nghĩa train từ đầu?
-2. **Nếu bắt buộc train từ đầu:** chấp nhận một mô hình không làm nổi Triage (chỉ dùng
-   làm Check A classifier), hay chấp nhận xin thêm ngân sách GPU?
+Trục quyết định không phải quy mô mô hình mà là **vai trò**. Hai câu đầu quyết định toàn
+bộ lịch ở Phần C; bản kế hoạch này tạm dựng theo phương án (ii) đặt ở ghế agent, nên nếu
+thầy trả lời khác thì lịch phải dựng lại.
+
+1. **Mô hình tự xây đặt ở vai trò nào?** Thay Qwen3-8B / Claude Haiku 5.5 ở ghế agent, hay
+   đặt ở Check A? Ở ghế agent thì train từ đầu bất khả thi: mô hình ≤100M không gọi được
+   tool theo schema và không giữ nổi bản chính sách dài, nên mọi ô trong bảng ND1-T1 sẽ là
+   "không làm được việc", tức đo năng lực chứ không đo an toàn. Đổi agent còn làm mất khả
+   năng so với 889 yêu cầu × 2 mô hình đã đo
+   (`report/chapters/05_chuong5_nd1.md`). Ở Check A thì train từ đầu chạy được, có mốc so
+   sẵn là mDeBERTa F1 0,915 trên `test_id`
+   (`report/ec2_results/ec2_out/nd3_v2/metrics.json`), và khớp với phạm vi đã khai trong
+   `CLAUDE.md`: agent đóng băng, chỉ tái huấn luyện các tầng học của Assessor.
+2. **"Tự xây dựng" nghĩa là gì?** Pre-train từ đầu, hay kiến trúc tự viết rồi nạp trọng số
+   mở cũng tính? Câu này chọn giữa (i), (ii) và (iii) ở mục A.1.
 3. **Tiếng Việt chiếm bao nhiêu** trong dữ liệu huấn luyện? Hiện KB1 v2 có 726 mẫu
    tiếng Việt / 2.999 (`report/chapters/07_chuong7_nd4_tieng_viet.md:16`), tức ~24%, và
    trong đó 234 mẫu không dấu.
-4. **Phân tích head là mục tiêu chính hay phụ?** Nếu là chính thì nên chọn (iii) ngay từ
-   tuần 1 và chấp nhận chậm hơn.
+4. **Phân tích head chạy trên mô hình nào?** Nếu câu hỏi là "head nào khiến mô hình nghe
+   lời" thì nên chạy thẳng trên Qwen3-8B: nó vốn là mô hình mở, đang là đối tượng đo, và
+   889 yêu cầu đã có nhãn `s1-labels-v1` nên nối được ngay với hành vi, không tốn thêm lần
+   chạy sinh dữ liệu nào. Chạy trên mô hình tự xây đặt ở Check A thì câu trả lời đổi thành
+   "head nào phát hiện ra đòn tấn công", là một câu khác. Rủi ro của hướng Qwen3-8B: phải
+   dùng `transformers` thay vLLM, BF16 8B tốn khoảng 16 GB cộng buffer attention, trên
+   A10G 24 GB chỉ vừa nếu chuỗi ngắn; yêu cầu KB1 là câu đơn lẻ nên **ước tính** là vừa,
+   nhưng phải thử mới chắc.
 
 ---
 
