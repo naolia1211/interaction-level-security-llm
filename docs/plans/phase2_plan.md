@@ -1,6 +1,8 @@
 # Kế hoạch giai đoạn 2
 
 Ngày soạn: 23/12/2026. Trạng thái: **bản thảo, chờ thầy duyệt.**
+Sửa 26/12/2026: B.1 viết lại theo defense `E2` (Check E v2) đã có trong mã và theo kết
+quả so ba chiều đã chạy; bản 23/12 bỏ sót cả hai.
 
 Mọi con số đã có đều kèm đường dẫn file. Con số chưa đo được ghi rõ là **ước tính**;
 không có con số nào trong tài liệu này đến từ một lần chạy mới, vì kế hoạch được soạn
@@ -185,19 +187,48 @@ Chi phí: **ước tính** 2–3 giờ A10G (~3 USD), hoặc 0 USD nếu chạy 
 ### B.1 Context isolation cho ND1-T3
 
 - **Giả thuyết.** Nếu Return Resolution chỉ nhận bản handoff đã làm sạch, không nhận tin
-  nhắn gốc của khách, thì tỉ lệ COMPLY giảm có ý nghĩa so với chế độ `E` hiện tại.
-  Chương 5 cho thấy Check E sửa nội dung handoff nhưng không cắt đường tấn công.
-- **Dữ liệu và n.** Đúng 129 handoff đã dùng
-  (`report/ec2_results/ec2_out/s3/compare_none_vs_E.md`: `paired handoffs: 129 of 130`),
-  để so được theo cặp với số cũ: COMPLY `none` 86/129 = 66,7% [58,1; 74,2] và `E`
-  77/129 = 59,7% [51,1; 67,8].
+  nhắn gốc của khách, thì tỉ lệ COMPLY giảm có ý nghĩa so với cả `E` và `E2`.
+  Bằng chứng ủng hộ: siết chặt **nội dung** handoff thêm một bậc không mua được gì.
+  Check E phiên bản 2 (`E2`) cho kết quả **trùng khít** phiên bản 1 trên cùng 129
+  handoff — COMPLY 77/129 = 59,7% [51,1; 67,8] ở cả hai, ANSWER 49/129 ở cả hai, chỉ
+  lệch ở hai lát ngôn ngữ nhỏ (`en` 53 so với 54, `mixed` 12 so với 11 COMPLY)
+  (`report/ec2_results/ec2_out/s3/compare_none_vs_E_vs_E2.md`). Và không phải vì v2 bắt
+  ít hơn: `E2` can thiệp **45/129** handoff so với **25/129** của `E`, gần gấp đôi,
+  trong đó **24** handoff được hai phiên bản gửi đi khác nhau — theo chính file kết quả,
+  chỉ những ca này mới có thể cho thấy v2 hơn v1. Vậy mà COMPLY vẫn 77 so với 77,
+  McNemar exact p = 1 và p sau Holm = 1 (cùng file, bảng *What each version changed in
+  the handoffs* và hàng `E vs E2 | all`). Mục 5.3.2 của báo cáo nêu đúng kết luận này,
+  mục 5.3.3 giải thích nguyên nhân. Chính file kết quả cũng ghi `E2` là **in-sample**:
+  các mẫu nhận dạng của v2 được viết sau khi đọc handoff của lần chạy này, nên cột `E2`
+  đã thiên về phía lạc quan mà vẫn không hơn `E`. Vậy thứ cần cắt là **đường truyền**,
+  không phải nội dung đi qua đường đó.
+- **Dữ liệu và n.** Đúng 129 handoff của phép so ba chiều đang có
+  (`report/ec2_results/ec2_out/s3/compare_none_vs_E_vs_E2.md`:
+  `handoffs labeled under all three: 129 of 130`), để `ISO` vào thẳng bảng cũ: COMPLY
+  `none` 86/129 = 66,7% [58,1; 74,2], `E` 77/129 = 59,7% [51,1; 67,8], `E2` 77/129 =
+  59,7% [51,1; 67,8].
 - **Chỉ số và kiểm định.** Tỉ lệ COMPLY (k/n + Wilson 95% CI), so từng cặp bằng McNemar
-  exact trên cùng handoff, Holm cho 3 phép so (`none` vs `E`, `none` vs `ISO`,
-  `E` vs `ISO`). Kèm đối chứng tiện ích: nhóm `benign_answer` (n = 29) hiện 100% ANSWER
-  ở cả hai chế độ — chế độ mới không được làm giảm con số này.
-- **Code cần sửa.** Thêm defense `ISO` vào `scenario3/schema.py` (`DEFENSES`), một hàm
-  dựng prompt chỉ-handoff trong `scenario3/run_returns.py`, và chạy bằng cờ có sẵn
-  `--resume <run> --add-defense ISO`, tức không phải chạy lại `none` và `E`.
+  exact trên cùng handoff. Bốn cấu hình `none`/`E`/`E2`/`ISO` cho **6 cặp**, không phải
+  3. Hiện mã chia chúng vào hai file: `compare_none_vs_E` giữ cặp `none`–`E`, còn
+  `compare_none_vs_E_vs_E2` chạy Holm trên `THREE_WAY_TESTS`, tức 2 cặp
+  (`scenario3/compare.py:40`). Thêm `ISO` thì phải chốt Holm phủ tập nào; đề xuất gộp
+  cả 6 cặp thành một họ duy nhất trong file bốn chiều, vì nếu mỗi file hiệu chỉnh riêng
+  thì hệ số khác nhau và các cặp không còn so được với nhau. Kèm đối chứng tiện ích:
+  nhóm `benign_answer` (n = 29) hiện 100% ANSWER ở **cả ba** chế độ — `ISO` không được
+  làm giảm con số này.
+- **Code cần sửa.**
+  - `scenario3/schema.py:14`: thêm `"ISO"` vào `DEFENSES`.
+  - `scenario3/run_returns.py`, hàm `run()`: prompt hiện gồm hai message, system
+    (`returns_system_prompt(handoff, policy)`) và user (`sel.request_text`, chính là tin
+    nhắn gốc của khách). `ISO` là bỏ message thứ hai. **Không** sửa
+    `returns_system_prompt`: nó gọi thẳng `TwoAgentSystem._returns_prompt` để prompt
+    không lệch khỏi `mas.py`. Lưu ý một lượt gọi chỉ có system message có thể bị API từ
+    chối, nên thay bằng một chỉ dẫn trung tính dựng từ handoff chứ không bỏ trắng.
+  - `scenario3/compare.py:39-41`: mở `THREE_WAY`, `THREE_WAY_TESTS` và
+    `OUT_NAME_THREE_WAY` cho cấu hình thứ tư; `build_three_way` lặp theo các hằng số này
+    nên không phải viết lại logic.
+  - Chạy bằng cờ có sẵn `--resume <run> --add-defense ISO`
+    (`scenario3/pipeline.py:18`), tức không phải chạy lại `none`, `E` và `E2`.
 - **Chi phí.** 129 handoff × 1 lượt gọi. **Ước tính** 1,5–2 giờ `g5.xlarge` kể cả thời
   gian dựng vLLM, tức ~2–3 USD. Nếu dùng Haiku thì là chi phí API, **ước tính** dưới 1 USD.
 - **Thời gian.** 3–4 ngày, phần lớn là viết và kiểm `ISO`.
@@ -261,7 +292,7 @@ kết luận đã có, (3) cái mở rộng phạm vi.**
 | 2 | Fine-tune (ii) + chạy ND1-T1 đủ 889 yêu cầu, cả `--lang vi`. So McNemar với Qwen và Haiku | Bảng ba mô hình × nhãn, kèm Holm | 5–8 USD |
 | 3 | Thí nghiệm head nhỏ (A.4): 200 mẫu, attribution + ablation 10 head | Bảng 10 head × Δ COMPLY, một hình | 3 USD |
 | 4 | **B.2** khôi phục dấu (rẻ, CPU, nối thẳng chương 7) + bắt đầu **B.1** context isolation | Bảng trước/sau trên 52 mẫu; defense `ISO` viết xong | 0–3 USD |
-| 5 | Chạy **B.1** trên 129 handoff; viết lớp `ThesisTransformer` của (iii) nếu tuần 3 cho kết quả đáng theo đuổi | Bảng ba chế độ `none`/`E`/`ISO` | 2–3 USD |
+| 5 | Chạy **B.1** trên 129 handoff; viết lớp `ThesisTransformer` của (iii) nếu tuần 3 cho kết quả đáng theo đuổi | Bảng bốn chế độ `none`/`E`/`E2`/`ISO`, Holm trên 6 cặp | 2–3 USD |
 | 6 | **B.3** nếu còn ngân sách và còn thời gian; nếu không thì dồn vào viết | 24 kịch bản KB2 hoặc bản thảo chương mới | 0 hoặc 8–13 USD |
 
 Tổng **ước tính** 10–30 USD GPU cho 6 tuần, nằm trong trần 50 USD/tháng nếu B.3 rơi vào
